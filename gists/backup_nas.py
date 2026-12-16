@@ -5,8 +5,8 @@
 # ///
 """Encrypted, incremental backups of a NAS share to one or more restic repositories.
 
-Test: tests/python/test_nas_backup.py
-Run:  uv run tests/python/test_nas_backup.py   (from the repo root)
+Test: tests/python/test_backup_nas.py
+Run:  uv run tests/python/test_backup_nas.py   (from the repo root)
 
 restic splits files into chunks, encrypts them (contents, names, sizes and folder
 structure), and uploads only chunks a repository doesn't already have. This script
@@ -51,10 +51,10 @@ SETUP
 4. Mount the share read-only (fstab or systemd automount), then create the sentinel
    from a machine with write access:  touch /path/to/share/.nas-backup-sentinel
 5. Write the config, then:
-       nas_backup.py init
-       nas_backup.py run --dry-run
-       nas_backup.py run            # the first upload can take days; rerun to resume
-6. Schedule `nas_backup.py run` daily with a systemd user timer. The service needs
+       backup_nas.py init
+       backup_nas.py run --dry-run
+       backup_nas.py run            # the first upload can take days; rerun to resume
+6. Schedule `backup_nas.py run` daily with a systemd user timer. The service needs
    SSH_AUTH_SOCK set to the agent's socket and TimeoutStartSec=infinity.
 
 
@@ -62,11 +62,11 @@ RESTORE
 -------
 List snapshots, then browse or restore from one:
 
-    nas_backup.py restic hetzner snapshots
-    nas_backup.py restic hetzner ls latest /mnt/net/apothiki/media/Photos
-    nas_backup.py restic hetzner restore latest --target /tmp/restore \\
+    backup_nas.py restic hetzner snapshots
+    backup_nas.py restic hetzner ls latest /mnt/net/apothiki/media/Photos
+    backup_nas.py restic hetzner restore latest --target /tmp/restore \\
         --include /mnt/net/apothiki/media/Photos
-    nas_backup.py restic hetzner mount /tmp/browse      # every snapshot as a folder
+    backup_nas.py restic hetzner mount /tmp/browse      # every snapshot as a folder
 
 From a new machine with nothing but the password: install restic, recreate the SSH key
 and alias (or log in with the Hetzner password), then run restic directly with
@@ -656,7 +656,7 @@ def cmd_run(
                     continue
                 restic = open_repo(repo, config, secrets)
                 if not restic.exists():
-                    skipped.append(f"{repo.name}: repository doesn't exist. Run: nas_backup.py init")
+                    skipped.append(f"{repo.name}: repository doesn't exist. Run: backup_nas.py init")
                     continue
                 latest = restic.latest_snapshot()
             except AbortRun:
@@ -866,7 +866,7 @@ def main(argv: list[str] | None = None) -> int:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
-                logger.error("Another nas_backup.py run is in progress")
+                logger.error("Another backup_nas.py run is in progress")
                 return 1
             state = State(args.state_dir / "state.json")
             if args.command == "init":
