@@ -1,6 +1,6 @@
 # Hetzner Storage Box for restic backups
 
-This guide takes you from no Hetzner account to a Storage Box that [`nas_backup.py`](../gists/nas_backup.py) backs up to every night. At the end you have:
+This guide takes you from no Hetzner account to a Storage Box that [`backup_nas.py`](../gists/backup_nas.py) backs up to every night. At the end you have:
 
 - a Hetzner account protected by 2FA
 - a Storage Box with automatic snapshots that a stolen SSH key can't delete
@@ -147,7 +147,7 @@ Run these on the machine that runs the backups (`globule`).
 
    `install-ssh-key` adds the key without overwriting existing ones. `ssh-copy-id` and `scp` replace the whole `authorized_keys` file instead.
 
-3. Add a host alias to `~/.ssh/config`. restic and `nas_backup.py` use this alias, so the port and key never appear in the repository URL:
+3. Add a host alias to `~/.ssh/config`. restic and `backup_nas.py` use this alias, so the port and key never appear in the repository URL:
 
    ```text
    Host nas-backup-hetzner
@@ -158,7 +158,7 @@ Run these on the machine that runs the backups (`globule`).
        IdentitiesOnly yes
    ```
 
-4. Load the key into ssh-agent. Repeat this after every reboot of `globule`. `nas_backup.py` checks for the key and emails you this command if it's missing.
+4. Load the key into ssh-agent. Repeat this after every reboot of `globule`. `backup_nas.py` checks for the key and emails you this command if it's missing.
 
    ```sh
    ssh-add ~/.ssh/nas_backup_hetzner
@@ -189,7 +189,7 @@ Run these on the machine that runs the backups (`globule`).
 
    ```sh
    mkdir -p ~/.config/nas-backup
-   nas_backup.py example-config > ~/.config/nas-backup/config.toml
+   backup_nas.py example-config > ~/.config/nas-backup/config.toml
    ```
 
    Set `[source] path` to the NAS share, and keep the `hetzner` repo block that points at `pass:nas-backup/hetzner/repository` and `~/.ssh/nas_backup_hetzner`.
@@ -197,30 +197,30 @@ Run these on the machine that runs the backups (`globule`).
 3. Create the repository. This is safe to run again: it skips repositories that already exist.
 
    ```sh
-   nas_backup.py init
+   backup_nas.py init
    ```
 
 4. Rehearse a backup without writing anything:
 
    ```sh
-   nas_backup.py run --dry-run
+   backup_nas.py run --dry-run
    ```
 
 5. Start the first upload. At about 40 Mbps, 2 TB takes roughly 5 days. If it's interrupted, run it again: chunks already uploaded aren't sent twice.
 
    ```sh
-   nas_backup.py run
+   backup_nas.py run
    ```
 
-   After that, the systemd timer runs it every night. Setup steps for the NAS side (the read-only mount and the sentinel file) are in the [`nas_backup.py`](../gists/nas_backup.py) docstring.
+   After that, the systemd timer runs it every night. Setup steps for the NAS side (the read-only mount and the sentinel file) are in the [`backup_nas.py`](../gists/backup_nas.py) docstring.
 
 ## 7. Check on it and restore
 
 ```sh
-nas_backup.py status                               # last snapshot, size, last prune and check
-nas_backup.py restic hetzner snapshots             # every snapshot
-nas_backup.py restic hetzner ls latest             # files in the newest snapshot
-nas_backup.py restic hetzner restore latest --target /tmp/restore --include /mnt/net/apothiki/media/Photos
+backup_nas.py status                               # last snapshot, size, last prune and check
+backup_nas.py restic hetzner snapshots             # every snapshot
+backup_nas.py restic hetzner ls latest             # files in the newest snapshot
+backup_nas.py restic hetzner restore latest --target /tmp/restore --include /mnt/net/apothiki/media/Photos
 ```
 
 You can also check how much of the box is used, from Hetzner's side:
@@ -229,7 +229,7 @@ You can also check how much of the box is used, from Hetzner's side:
 ssh nas-backup-hetzner df
 ```
 
-This number runs slightly above `nas_backup.py status`, because Hetzner's snapshots hold onto data that restic has pruned.
+This number runs slightly above `backup_nas.py status`, because Hetzner's snapshots hold onto data that restic has pruned.
 
 ### From a new machine
 
