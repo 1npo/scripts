@@ -3,7 +3,7 @@
 # requires-python = ">=3.11"
 # dependencies = []
 # ///
-"""Tests for gists/backup_gmail.py. Run from the repo root: uv run tests/python/test_backup_gmail.py
+"""Tests for scripts/backup_gmail.py. Run from the repo root: uv run tests/python/test_backup_gmail.py
 
 Gmail is faked with an in-memory object that answers the few imaplib calls the script
 makes. The gpg round trip is real (symmetric, so it needs no keyring) and is skipped
@@ -20,7 +20,7 @@ import time
 import unittest
 from pathlib import Path
 
-SCRIPT = Path(__file__).resolve().parents[2] / "gists" / "backup_gmail.py"
+SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "backup_gmail.py"
 spec = importlib.util.spec_from_file_location("backup_gmail", SCRIPT)
 bg = importlib.util.module_from_spec(spec)
 sys.modules["backup_gmail"] = bg
