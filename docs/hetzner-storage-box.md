@@ -1,6 +1,6 @@
 # Hetzner Storage Box for restic backups
 
-This guide takes you from no Hetzner account to a Storage Box that [`backup_nas.py`](../gists/backup_nas.py) backs up to every night. At the end you have:
+This guide takes you from no Hetzner account to a Storage Box that [`backup_nas.py`](../scripts/backup_nas.py) backs up to every night. At the end you have:
 
 - a Hetzner account protected by 2FA
 - a Storage Box with automatic snapshots that a stolen SSH key can't delete
@@ -212,7 +212,7 @@ Run these on the machine that runs the backups (`globule`).
    backup_nas.py run
    ```
 
-   After that, the systemd timer runs it every night. Setup steps for the NAS side (the read-only mount and the sentinel file) are in the [`backup_nas.py`](../gists/backup_nas.py) docstring.
+   After that, the systemd timer runs it every night. Setup steps for the NAS side (the read-only mount and the sentinel file) are in the [`backup_nas.py`](../scripts/backup_nas.py) docstring.
 
 ## 7. Check on it and restore
 

@@ -45,7 +45,7 @@ SETUP
    backups can never be decrypted.
 3. Set up the destination. For a Hetzner Storage Box (account, sub-account, snapshots,
    SSH key, ~/.ssh/config alias), follow docs/hetzner-storage-box.md in this repo:
-   https://github.com/1npo/gists/blob/main/docs/hetzner-storage-box.md
+   https://github.com/1npo/scripts/blob/main/docs/hetzner-storage-box.md
    Load each SFTP repository's key into ssh-agent after every boot:
        ssh-add ~/.ssh/nas_backup_hetzner
 4. Mount the share read-only (fstab or systemd automount), then create the sentinel

@@ -3,7 +3,7 @@
 # requires-python = ">=3.11"
 # dependencies = []
 # ///
-"""Tests for gists/backup_nas.py. Run from the repo root: uv run tests/python/test_backup_nas.py
+"""Tests for scripts/backup_nas.py. Run from the repo root: uv run tests/python/test_backup_nas.py
 
 restic, pass, ssh-add and ssh-keygen are faked at the script's run_cmd/stream_cmd seam,
 so nothing here touches a real repository, password store or agent.
@@ -20,7 +20,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-SCRIPT = Path(__file__).resolve().parents[2] / "gists" / "backup_nas.py"
+SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "backup_nas.py"
 spec = importlib.util.spec_from_file_location("backup_nas", SCRIPT)
 nb = importlib.util.module_from_spec(spec)
 sys.modules["backup_nas"] = nb
