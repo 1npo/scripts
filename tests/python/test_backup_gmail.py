@@ -5,19 +5,30 @@
 # ///
 """Tests for scripts/backup_gmail.py. Run from the repo root: uv run tests/python/test_backup_gmail.py
 
-Gmail is faked with an in-memory object that answers the few imaplib calls the script
-makes. The gpg round trip is real (symmetric, so it needs no keyring) and is skipped
-when gpg isn't installed. Nothing here touches the network.
+Gmail is faked two ways: an in-memory object that answers the few GmailApi calls the sync
+makes, and a small HTTP server on 127.0.0.1 for the token and API endpoints. The gpg round
+trip is real (symmetric, so it needs no keyring) and is skipped when gpg isn't installed.
+Nothing here touches the network.
 """
 
+import base64
+import contextlib
+import hashlib
+import http.server
 import importlib.util
 import io
+import json
+import logging
 import shutil
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 import unittest
+import urllib.error
+import urllib.parse
+import urllib.request
 from pathlib import Path
 
 SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "backup_gmail.py"
@@ -26,57 +37,42 @@ bg = importlib.util.module_from_spec(spec)
 sys.modules["backup_gmail"] = bg
 spec.loader.exec_module(bg)
 
-LIST_LINES = [
-    b'(\\HasNoChildren) "/" "INBOX"',
-    b'(\\HasNoChildren) "/" "Work"',
-    b'(\\HasNoChildren) "/" "Receipts"',
-    b'(\\HasNoChildren) "/" "Caf&AOk-"',
-    b'(\\HasNoChildren \\Sent) "/" "[Gmail]/Sent Mail"',
-    b'(\\HasNoChildren \\All) "/" "[Gmail]/All Mail"',
-    b'(\\HasNoChildren \\Trash) "/" "[Gmail]/Trash"',
-    b'(\\HasNoChildren \\Junk) "/" "[Gmail]/Spam"',
-    b'(\\HasNoChildren \\Flagged) "/" "[Gmail]/Starred"',
-    b'(\\HasNoChildren \\Important) "/" "[Gmail]/Important"',
-    b'(\\Noselect \\HasChildren) "/" "[Gmail]"',
-]
+LABELS = [
+    {"id": "INBOX", "name": "INBOX", "type": "system"},
+    {"id": "SENT", "name": "SENT", "type": "system"},
+    {"id": "DRAFT", "name": "DRAFT", "type": "system"},
+    {"id": "SPAM", "name": "SPAM", "type": "system"},
+    {"id": "TRASH", "name": "TRASH", "type": "system"},
+    {"id": "STARRED", "name": "STARRED", "type": "system"},
+    {"id": "IMPORTANT", "name": "IMPORTANT", "type": "system"},
+    {"id": "UNREAD", "name": "UNREAD", "type": "system"},
+    {"id": "CATEGORY_PROMOTIONS", "name": "CATEGORY_PROMOTIONS", "type": "system"},
+    {"id": "Label_1", "name": "Work", "type": "user"},
+    {"id": "Label_2", "name": "Receipts", "type": "user"},
+    {"id": "Label_3", "name": "Café", "type": "user"},
+    {"id": "Label_4", "name": "Home/Bills", "type": "user"},
+]  # fmt: skip
 
 
-class FakeImap:
-    """folders: {name: {uid: (gm_msgid, raw bytes)}}"""
+class FakeGmail:
+    """Stands in for GmailApi. folders: {label id or None for All Mail: {message id: raw}}"""
 
-    def __init__(self, folders, validity=1):
+    def __init__(self, folders):
         self.folders = folders
-        self.validity = validity
-        self.selected = None
         self.body_fetches = 0
 
-    def list(self):
-        return "OK", LIST_LINES
+    def list_labels(self):
+        return LABELS
 
-    def select(self, mailbox, readonly=False):
-        name = mailbox.strip('"')
-        if name not in self.folders:
-            return "NO", [b"nope"]
-        self.selected = name
-        return "OK", [str(len(self.folders[name])).encode()]
+    def list_ids(self, folder):
+        return sorted(self.folders.get(folder.id, {}), key=lambda i: int(i, 16))
 
-    def response(self, code):
-        return code, [str(self.validity).encode()]
-
-    def uid(self, command, *args):
-        msgs = self.folders[self.selected]
-        if command == "SEARCH":
-            first = int(args[1].split()[1].split(":")[0])
-            return "OK", [" ".join(str(u) for u in sorted(msgs) if u >= first).encode()]
-        uids = [int(u) for u in args[0].split(",")]
-        if "BODY.PEEK[]" in args[1]:
-            self.body_fetches += 1
-            uid = uids[0]
-            if uid not in msgs:
-                return "OK", [None]
-            head = f'1 (UID {uid} INTERNALDATE "01-Jan-2024 10:00:00 +0000" BODY[] {{9}}'.encode()
-            return "OK", [(head, msgs[uid][1]), b")"]
-        return "OK", [f"1 (UID {u} X-GM-MSGID {msgs[u][0]})".encode() for u in uids if u in msgs]
+    def get_raw(self, message_id):
+        self.body_fetches += 1
+        for messages in self.folders.values():
+            if message_id in messages:
+                return messages[message_id], time.gmtime(1704103200)
+        return None
 
 
 def msg(subject: str, body: str = "hello\r\n") -> bytes:
@@ -85,51 +81,50 @@ def msg(subject: str, body: str = "hello\r\n") -> bytes:
 
 def make_account():
     return {
-        "INBOX": {1: ("100", msg("in 1")), 2: ("101", msg("in 2"))},
-        "[Gmail]/Sent Mail": {1: ("200", msg("sent 1"))},
-        "Work": {1: ("100", msg("in 1")), 2: ("300", msg("work only"))},
-        "Receipts": {},
-        "Caf&AOk-": {},
-        "[Gmail]/All Mail": {
-            1: ("100", msg("in 1")),
-            2: ("101", msg("in 2")),
-            3: ("200", msg("sent 1")),
-            4: ("300", msg("work only")),
-            5: ("400", msg("archived, no label")),
+        "INBOX": {"64": msg("in 1"), "65": msg("in 2")},
+        "SENT": {"c8": msg("sent 1")},
+        "Label_1": {"64": msg("in 1"), "12c": msg("work only")},
+        None: {
+            "64": msg("in 1"),
+            "65": msg("in 2"),
+            "c8": msg("sent 1"),
+            "12c": msg("work only"),
+            "190": msg("archived, no label"),
         },
     }
 
 
-class TestFolders(unittest.TestCase):
-    def test_plan_order_and_skips(self):
-        plan = bg.plan_folders(LIST_LINES, False, set())
+class TestPlanFolders(unittest.TestCase):
+    def test_default_order_skips_views_and_spam_trash(self):
+        plan = bg.plan_folders(LABELS, False, set())
+
         self.assertEqual(
             [f.display for f in plan],
-            ["INBOX", "[Gmail]/Sent Mail", "Café", "Receipts", "Work", "[Gmail]/All Mail"],
+            ["INBOX", "Sent Mail", "Café", "Drafts", "Home/Bills", "Receipts", "Work", "All Mail"],
         )
 
-    def test_spam_trash_opt_in(self):
-        plan = bg.plan_folders(LIST_LINES, True, set())
-        names = {f.display for f in plan}
-        self.assertTrue({"[Gmail]/Trash", "[Gmail]/Spam"} <= names)
-        self.assertNotIn("[Gmail]/Starred", names)
+    def test_all_mail_has_no_label_id(self):
+        plan = bg.plan_folders(LABELS, False, set())
 
-    def test_exclude_by_decoded_name(self):
-        plan = bg.plan_folders(LIST_LINES, False, {"Café", "Work"})
+        self.assertIsNone(plan[-1].id)
+
+    def test_spam_trash_opt_in_adds_them(self):
+        names = {f.display for f in bg.plan_folders(LABELS, True, set())}
+
+        self.assertTrue({"Spam", "Trash"} <= names)
+        self.assertFalse({"STARRED", "IMPORTANT", "CATEGORY_PROMOTIONS", "UNREAD"} & names)
+
+    def test_exclude_by_name_or_id(self):
+        plan = bg.plan_folders(LABELS, False, {"Café", "Label_1"})
+
         self.assertFalse({"Café", "Work"} & {f.display for f in plan})
 
     def test_filenames(self):
-        plan = {f.display: f.filename for f in bg.plan_folders(LIST_LINES, False, set())}
-        self.assertEqual(plan["[Gmail]/Sent Mail"], "Sent Mail.mbox")
+        plan = {f.display: f.filename for f in bg.plan_folders(LABELS, False, set())}
+
+        self.assertEqual(plan["Sent Mail"], "Sent Mail.mbox")
         self.assertEqual(plan["Café"], "Café.mbox")
-
-    def test_utf7(self):
-        self.assertEqual(bg.decode_utf7("Caf&AOk-"), "Café")
-        self.assertEqual(bg.decode_utf7("R&-D"), "R&D")
-        self.assertEqual(bg.decode_utf7("&ZeVnLIqe-"), "日本語")
-
-    def test_quote_mailbox(self):
-        self.assertEqual(bg.quote_mailbox('a"b\\c'), '"a\\"b\\\\c"')
+        self.assertEqual(plan["Home/Bills"], "Home - Bills.mbox")
 
 
 class TestMbox(unittest.TestCase):
@@ -153,82 +148,333 @@ class TestSync(unittest.TestCase):
         self.mail = self.tmp / "mail"
         self.state = bg.State(self.tmp / "state.json")
 
-    def sync(self, imap, **kw):
-        folders = bg.plan_folders(imap.list()[1], False, set())
-        return bg.sync_mailbox(imap, folders, self.state, self.mail, **kw)
+    def sync(self, api, **kw):
+        folders = bg.plan_folders(api.list_labels(), False, set())
+        return bg.sync_mailbox(api, folders, self.state, self.mail, **kw)
 
     def count(self, name):
-        return (self.mail / name).read_bytes().count(b"\nFrom MAILER-DAEMON ") + (
-            (self.mail / name).read_bytes().startswith(b"From MAILER-DAEMON ")
-        )
+        return (self.mail / name).read_bytes().count(b"From MAILER-DAEMON ")
 
     def test_each_message_stored_once_in_first_folder(self):
-        stats = self.sync(FakeImap(make_account()))
+        stats = self.sync(FakeGmail(make_account()))
+
         self.assertEqual(stats.new, 5)
         self.assertEqual(self.count("INBOX.mbox"), 2)
         self.assertEqual(self.count("Sent Mail.mbox"), 1)
-        self.assertEqual(self.count("Work.mbox"), 1)  # 100 was already in INBOX
+        self.assertEqual(self.count("Work.mbox"), 1)  # 64 was already in INBOX
         self.assertEqual(self.count("All Mail.mbox"), 1)  # only the unlabeled one
         self.assertIn(b"archived, no label", (self.mail / "All Mail.mbox").read_bytes())
         self.assertTrue(self.state.data["dirty"])
 
     def test_second_run_downloads_only_new_mail(self):
         account = make_account()
-        self.sync(FakeImap(account))
+        self.sync(FakeGmail(account))
         self.state = bg.State(self.tmp / "state.json")  # as if a fresh process
-        account["INBOX"][3] = ("500", msg("brand new"))
-        account["[Gmail]/All Mail"][6] = ("500", msg("brand new"))
-        imap = FakeImap(account)
-        stats = self.sync(imap)
+        account["INBOX"]["1f4"] = msg("brand new")
+        account[None]["1f4"] = msg("brand new")
+        api = FakeGmail(account)
+
+        stats = self.sync(api)
+
         self.assertEqual(stats.new, 1)
-        self.assertEqual(imap.body_fetches, 1)
+        self.assertEqual(api.body_fetches, 1)
         self.assertEqual(self.count("INBOX.mbox"), 3)
 
     def test_deleted_mail_stays_in_backup(self):
         account = make_account()
-        self.sync(FakeImap(account))
-        del account["INBOX"][1]
-        self.sync(FakeImap(account))
+        self.sync(FakeGmail(account))
+        del account["INBOX"]["64"]
+
+        self.sync(FakeGmail(account))
+
         self.assertIn(b"Subject: in 1", (self.mail / "INBOX.mbox").read_bytes())
 
-    def test_uidvalidity_change_does_not_duplicate(self):
-        account = make_account()
-        self.sync(FakeImap(account, validity=1))
-        stats = self.sync(FakeImap(account, validity=2))
-        self.assertEqual(stats.new, 0)
-        self.assertEqual(self.count("INBOX.mbox"), 2)
-
     def test_dry_run_writes_nothing(self):
-        stats = self.sync(FakeImap(make_account()), dry_run=True)
+        stats = self.sync(FakeGmail(make_account()), dry_run=True)
+
         self.assertEqual(stats.new, 5)
         self.assertFalse(self.mail.exists())
         self.assertFalse((self.tmp / "state.json").exists())
         self.assertFalse(self.state.data["dirty"])
 
-    def test_expunged_message_is_skipped(self):
-        imap = FakeImap({"INBOX": {1: ("1", msg("a")), 2: ("2", msg("b"))}})
-        orig = imap.uid
+    def test_deleted_between_list_and_fetch_is_skipped(self):
+        api = FakeGmail({"INBOX": {"1": msg("a"), "2": msg("b")}})
+        orig = api.get_raw
+        api.get_raw = lambda message_id: None if message_id == "1" else orig(message_id)
 
-        def uid(command, *args):
-            if command == "FETCH" and "BODY.PEEK[]" in args[1] and args[0] == "1":
-                imap.body_fetches += 1
-                return "OK", [None]
-            return orig(command, *args)
+        stats = self.sync(api)
 
-        imap.uid = uid
-        stats = self.sync(imap)
         self.assertEqual(stats.new, 1)
+        self.assertEqual(self.count("INBOX.mbox"), 1)
 
     def test_state_survives_reload(self):
-        self.sync(FakeImap(make_account()))
+        self.sync(FakeGmail(make_account()))
+
         reloaded = bg.State(self.tmp / "state.json")
-        self.assertEqual(reloaded.seen, {"100", "101", "200", "300", "400"})
-        self.assertEqual(reloaded.folder("INBOX")["last_uid"], 2)
+
+        self.assertEqual(reloaded.seen, {"64", "65", "c8", "12c", "190"})
+        self.assertEqual(reloaded.folder("INBOX")["count"], 2)
+
+    def test_failure_keeps_progress_so_far(self):
+        api = FakeGmail(make_account())
+        orig = api.get_raw
+
+        def flaky(message_id):
+            if message_id == "c8":
+                raise bg.BackupError("boom")
+            return orig(message_id)
+
+        api.get_raw = flaky
+
+        with self.assertRaises(bg.BackupError):
+            self.sync(api)
+
+        reloaded = bg.State(self.tmp / "state.json")
+        self.assertEqual(reloaded.seen, {"64", "65"})
+
+
+class TestStateUpgrade(unittest.TestCase):
+    def test_imap_state_keeps_mail_recognised(self):
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        old = {
+            "folders": {"INBOX": {"uidvalidity": 1, "last_uid": 9, "count": 3},
+                        "[Gmail]/Sent Mail": {"uidvalidity": 1, "last_uid": 4, "count": 1}},
+            "seen": ["100", "200"],
+            "dirty": True,
+        }  # fmt: skip
+        (tmp / "state.json").write_text(json.dumps(old))
+
+        state = bg.State(tmp / "state.json")
+
+        self.assertEqual(state.seen, {"64", "c8"})  # 100 and 200 in hex
+        self.assertEqual(state.folder("Sent Mail"), {"count": 1})
+        self.assertEqual(state.folder("INBOX"), {"count": 3})
+        self.assertTrue(state.data["dirty"])
+
+    def test_upgraded_state_is_not_converted_twice(self):
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        bg.State(tmp / "state.json").save()
+        first = bg.State(tmp / "state.json")
+        first.seen.add("64")
+        first.save()
+
+        self.assertEqual(bg.State(tmp / "state.json").seen, {"64"})
+
+
+class FakeGoogle:
+    """A local stand-in for Google's token endpoint and the Gmail API."""
+
+    def __init__(self, pages):
+        outer = self
+        self.pages = pages  # list-messages pages, each a list of ids
+        self.messages = {}  # id -> raw bytes
+        self.token_posts = []
+        self.requests = []
+        self.errors = []  # queued (status, body) answers for the next GETs
+        self.token_reply = (200, {"access_token": "access"})
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def reply(self, status, body):
+                data = json.dumps(body).encode()
+                self.send_response(status)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def do_POST(self):
+                body = self.rfile.read(int(self.headers["Content-Length"])).decode()
+                outer.token_posts.append(dict(urllib.parse.parse_qsl(body)))
+                self.reply(*outer.token_reply)
+
+            def do_GET(self):
+                url = urllib.parse.urlsplit(self.path)
+                query = dict(urllib.parse.parse_qsl(url.query))
+                outer.requests.append((url.path, query))
+                if outer.errors:
+                    return self.reply(*outer.errors.pop(0))
+                if self.headers["Authorization"] != "Bearer access":
+                    return self.reply(401, {"error": {"message": "bad token"}})
+                if url.path.endswith("/labels"):
+                    return self.reply(200, {"labels": LABELS})
+                if url.path.endswith("/messages"):
+                    n = int(query.get("pageToken", 0))
+                    page = {"messages": [{"id": i} for i in outer.pages[n]]}
+                    if n + 1 < len(outer.pages):
+                        page["nextPageToken"] = str(n + 1)
+                    return self.reply(200, page)
+                raw = outer.messages.get(url.path.rsplit("/", 1)[1])
+                if raw is None:
+                    return self.reply(404, {"error": {"message": "Requested entity was not found."}})
+                encoded = base64.urlsafe_b64encode(raw).decode().rstrip("=")
+                self.reply(200, {"raw": encoded, "internalDate": "1704103200000"})
+
+            def log_message(self, *args):
+                pass
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.server.server_port}"
+        threading.Thread(target=self.server.serve_forever, args=(0.01,), daemon=True).start()
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+class GoogleTestCase(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.google = FakeGoogle([["64", "65"], ["c8"]])
+        self.addCleanup(self.google.close)
+        self.patch(bg, "API_URL", self.google.url)
+        self.patch(bg, "TOKEN_URL", self.google.url + "/token")
+        self.patch(bg.time, "sleep", lambda s: None)
+        logging.disable(logging.CRITICAL)
+        self.addCleanup(logging.disable, logging.NOTSET)
+
+    def patch(self, obj, name, value):
+        self.addCleanup(setattr, obj, name, getattr(obj, name))
+        setattr(obj, name, value)
+
+
+class TestGmailApi(GoogleTestCase):
+    def test_list_ids_follows_pages_and_sorts_oldest_first(self):
+        self.google.pages = [["c8", "65"], ["64"]]
+
+        ids = bg.GmailApi("access").list_ids(bg.Folder("INBOX", "INBOX", 0))
+
+        self.assertEqual(ids, ["64", "65", "c8"])
+        self.assertEqual(self.google.requests[0][1]["labelIds"], "INBOX")
+        self.assertEqual(self.google.requests[0][1]["includeSpamTrash"], "false")
+
+    def test_all_mail_lists_without_a_label(self):
+        bg.GmailApi("access").list_ids(bg.Folder(None, "All Mail", 3))
+
+        self.assertNotIn("labelIds", self.google.requests[0][1])
+
+    def test_spam_folder_asks_for_spam_and_trash(self):
+        bg.GmailApi("access").list_ids(bg.Folder("SPAM", "Spam", 2))
+
+        self.assertEqual(self.google.requests[0][1]["includeSpamTrash"], "true")
+
+    def test_get_raw_decodes_message_and_received_time(self):
+        self.google.messages["64"] = b"Subject: hi\r\n\r\nbody\xff"
+
+        raw, received = bg.GmailApi("access").get_raw("64")
+
+        self.assertEqual(raw, b"Subject: hi\r\n\r\nbody\xff")
+        self.assertEqual(received.tm_year, 2024)
+
+    def test_get_raw_returns_none_for_deleted_message(self):
+        self.assertIsNone(bg.GmailApi("access").get_raw("nope"))
+
+    def test_retries_rate_limit_then_succeeds(self):
+        self.google.errors = [(429, {"error": {"message": "slow down"}})] * 2
+
+        labels = bg.GmailApi("access").list_labels()
+
+        self.assertEqual(len(labels), len(LABELS))
+        self.assertEqual(len(self.google.requests), 3)
+
+    def test_gives_up_after_repeated_server_errors(self):
+        self.google.errors = [(503, {"error": {"message": "down"}})] * bg.HTTP_ATTEMPTS
+
+        with self.assertRaisesRegex(bg.BackupError, "failed 6 times"):
+            bg.GmailApi("access").list_labels()
+
+    def test_permission_error_is_not_retried(self):
+        self.google.errors = [(403, {"error": {"message": "Gmail API has not been used"}})]
+
+        with self.assertRaisesRegex(bg.BackupError, "not been used"):
+            bg.GmailApi("access").list_labels()
+
+        self.assertEqual(len(self.google.requests), 1)
+
+
+class TestAuth(GoogleTestCase):
+    def sign_in(self, refresh_token, **redirect):
+        """Run `auth`, playing the browser. Returns (exit code, auth URL query, stdout)."""
+        config = self.tmp / "config.toml"
+        config.write_text(
+            f'[gmail]\nclient_id = "cid"\nclient_secret = "sec"\nrefresh_token = "{refresh_token}"\n'
+            + '[encryption]\nmethod = "age"\nrecipients = ["age1x"]\n'
+            + '[[destinations]]\nname = "d"\ntype = "local"\npath = "/x"\n'
+        )  # fmt: skip
+        seen = {}
+
+        def browser(url):
+            query = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(url).query))
+            seen.update(query)
+
+            def hit(**params):
+                with contextlib.suppress(urllib.error.HTTPError):
+                    target = f"{query['redirect_uri']}/?{urllib.parse.urlencode(params)}"
+                    urllib.request.urlopen(target, timeout=5).read()
+
+            def visit():
+                hit(state="forged", code="evil")
+                hit(state=query["state"], **(redirect or {"code": "good"}))
+
+            thread = threading.Thread(target=visit)
+            thread.start()
+            self.addCleanup(thread.join)
+
+        self.patch(bg.webbrowser, "open", browser)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = bg.main(["-c", str(config), "auth"])
+        return code, seen, out.getvalue()
+
+    def test_saves_token_to_pass_and_asks_only_for_read_only_access(self):
+        calls = []
+
+        def fake(args, timeout=None, check=False, stdin=None):
+            calls.append((args, stdin))
+            return bg.subprocess.CompletedProcess(args, 0, "", "")
+
+        self.patch(bg, "run_cmd", fake)
+        self.google.token_reply = (200, {"access_token": "access", "refresh_token": "refresh"})
+
+        code, query, out = self.sign_in("pass:gmail/token")
+
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            calls, [(["pass", "insert", "--multiline", "--force", "gmail/token"], "refresh\n")]
+        )
+        self.assertNotIn("refresh\n", out)
+        self.assertEqual(query["scope"], "https://www.googleapis.com/auth/gmail.readonly")
+        post = self.google.token_posts[0]
+        self.assertEqual(post["code"], "good")  # not the forged redirect's "evil"
+        digest = hashlib.sha256(post["code_verifier"].encode()).digest()
+        self.assertEqual(query["code_challenge"], base64.urlsafe_b64encode(digest).decode().rstrip("="))
+
+    def test_prints_token_when_config_has_no_pass_entry(self):
+        self.google.token_reply = (200, {"access_token": "access", "refresh_token": "refresh"})
+
+        code, _, out = self.sign_in("")
+
+        self.assertEqual(code, 0)
+        self.assertIn('refresh_token = "refresh"', out)
+
+    def test_refused_sign_in_exits_1_without_asking_for_a_token(self):
+        code = self.sign_in("", error="access_denied")[0]
+
+        self.assertEqual(code, 1)
+        self.assertEqual(self.google.token_posts, [])
+
+    def test_expired_sign_in_says_what_to_do(self):
+        self.google.token_reply = (400, {"error": "invalid_grant"})
+
+        with self.assertRaisesRegex(bg.BackupError, "backup_gmail.py auth"):
+            bg.post_token({})
 
 
 def config_for(**over):
     raw = dict(
-        user="u@gmail.com", password="pw", host="h", include_spam_trash=False, exclude=set(),
+        client_id="cid", client_secret="sec", refresh_token="rt", include_spam_trash=False,
+        exclude=set(),
         pass_timeout=1, method="age", recipients=["age1abc", "age1def"], recipients_file=None,
         passphrase=None, prefix="gmail", compress_level=1, keep_last=2, keep_local=False,
         skip_if_unchanged=True, destinations=[],
@@ -416,6 +662,16 @@ class TestConfig(unittest.TestCase):
         self.assertEqual([d.type for d in config.destinations], ["local", "rclone"])
         self.assertEqual(config.extension, "tar.gz.age")
         self.assertEqual(config.destinations[1].location, "gdrive:Backups/gmail")
+
+    def test_example_config_has_no_password(self):
+        config = bg.load_config(self.write(bg.EXAMPLE_CONFIG))
+        self.assertEqual(config.refresh_token, "pass:backup-gmail/refresh-token")
+        self.assertNotIn("password", bg.EXAMPLE_CONFIG.replace("passphrase", ""))
+
+    def test_old_app_password_config_is_rejected_with_missing_key(self):
+        text = bg.EXAMPLE_CONFIG.replace('client_id = "pass:backup-gmail/client-id"', 'user = "a@b.c"')
+        with self.assertRaisesRegex(bg.BackupError, "client_id"):
+            bg.load_config(self.write(text))
 
     def test_missing_config(self):
         with self.assertRaises(bg.BackupError):
