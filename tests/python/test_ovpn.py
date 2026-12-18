@@ -13,7 +13,7 @@ import zipfile
 from pathlib import Path
 from unittest import mock
 
-SCRIPT = Path(__file__).resolve().parents[3] / "scripts" / "ovpn.py"
+SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "ovpn.py"
 spec = importlib.util.spec_from_file_location("ovpn", SCRIPT)
 ovpn = importlib.util.module_from_spec(spec)
 sys.modules["ovpn"] = ovpn
