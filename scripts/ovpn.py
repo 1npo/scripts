@@ -8,7 +8,7 @@
 Downloads NordVPN's OpenVPN configs when the chosen server's config is missing. Reads the
 service credentials from the NORD_USER and NORD_PASS environment variables.
 
-Test: uv run --with requests --with pytest pytest tests/unit/scripts/test_ovpn.py
+Test: uv run --with requests --with pytest pytest tests/python/test_ovpn.py
 """
 
 import argparse
