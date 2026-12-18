@@ -8,6 +8,7 @@
 Test: tests/python/test_backup_gmail.py
 Run:  uv run tests/python/test_backup_gmail.py   (from the repo root)
 
+    auth            Sign in to Google once and store the refresh token
     run             Download new mail, build an encrypted archive, upload it everywhere
     folders         Show which Gmail folders would be backed up, in what order
     restore         Decrypt and unpack an archive into a folder of .mbox files
@@ -15,16 +16,17 @@ Run:  uv run tests/python/test_backup_gmail.py   (from the repo root)
 
 How it works
 ------------
-1. Mail is downloaded over IMAP into one standard .mbox file per Gmail folder. Folders
-   are read in this order: INBOX, Sent Mail, every other label/folder, then All Mail.
-   Gmail labels overlap, so each message is stored once, in the first folder that
-   holds it (matched by Gmail's own message id). Mail that is in neither INBOX nor Sent
-   therefore lands in its label's folder, or in All Mail if it has no label (archived).
-   Spam and Trash are skipped unless `include_spam_trash = true`. Starred and
-   Important are views of other folders, so they're skipped too.
-2. The mbox files are kept between runs, so each run downloads only new mail. Mail you
-   delete from Gmail stays in the backup. (The staging folder is not encrypted: keep it
-   on an encrypted disk.)
+1. Mail is downloaded with the Gmail API, using read-only access (the `gmail.readonly`
+   scope), into one standard .mbox file per Gmail folder. Folders are read in this order:
+   INBOX, Sent Mail, every other label (Drafts included), then All Mail. Gmail labels
+   overlap, so each message is stored once, in the first folder that holds it (matched
+   by Gmail's own message id). Mail that is in neither INBOX nor Sent therefore lands in
+   its label's folder, or in All Mail if it has no label (archived). Spam and Trash are
+   skipped unless `include_spam_trash = true`. Starred, Important and the inbox
+   categories are views of other folders, so they're skipped too.
+2. The mbox files are kept between runs, and each run downloads only mail that isn't
+   stored yet. Mail you delete from Gmail stays in the backup. (The staging folder is
+   not encrypted: keep it on an encrypted disk.)
 3. When there's new mail (or with `run --force`), the mbox files are streamed into a
    .tar.gz and encrypted with age or gpg. No unencrypted archive is ever written.
 4. The archive is uploaded to every destination: a local folder (such as a mounted
@@ -41,28 +43,46 @@ State:   ~/.local/state/backup-gmail/        (mbox files, state.json, archives)
 
 SETUP
 -----
-1. In Gmail: Settings > Forwarding and POP/IMAP > Enable IMAP. Leave "Limit IMAP folder
-   size" off, and make sure All Mail is ticked under "Show in IMAP" (archived mail
-   lives only there).
-2. Turn on 2-Step Verification, then create an app password at
-   https://myaccount.google.com/apppasswords. Store it:
-       pass insert backup-gmail/app-password
-   (Google Workspace accounts may have IMAP app passwords disabled by the admin.)
-3. Create an encryption key and keep the private half OFF this machine:
+1. Google's read-only access to Gmail needs your own OAuth client. (An app password
+   would also work over IMAP, but it can read, send and delete mail, and this can't.)
+   At https://console.cloud.google.com, signed in to any Google account:
+     a. Create a project, then enable the "Gmail API" in the API Library.
+     b. Configure the OAuth consent screen (Google Auth Platform) with the audience
+        "External", then publish the app so its status is "In production". Don't leave it
+        in "Testing": Google expires those sign-ins after 7 days. You don't need to submit
+        it for verification for your own use. (On Google Workspace, choose "Internal".)
+     c. Create an OAuth client of type "Desktop app", and store its id and secret:
+            pass insert backup-gmail/client-id
+            pass insert backup-gmail/client-secret
+   If you also use backup_gcal.py, you can use the same project and OAuth client for
+   both: enable the Calendar API too, and point both configs at the same client-id and
+   client-secret entries. Each script still keeps its own refresh token.
+2. Create an encryption key and keep the private half OFF this machine:
        age-keygen -o gmail-backup.key     # prints the public key (age1...)
    Put the public key in `[encryption] recipients`. Anyone with the private key
    can read the archives, and without it they can never be read. For gpg, use the
    key id of a public key in your keyring instead, or set a `passphrase`.
-4. Write the config, then:
+3. Write the config, then:
+       backup_gmail.py auth               # opens a browser; run once
        backup_gmail.py folders
        backup_gmail.py run --dry-run      # counts new mail, writes nothing
        backup_gmail.py run
-   Google limits IMAP downloads (about 2.5 GB/day). A big mailbox can take several
-   days to copy the first time. When Google cuts you off, the run stops, saves its
-   progress and exits 1; rerun it (or let the timer) to resume. No archive is made
-   until every folder is complete.
-5. Schedule `backup_gmail.py run` daily with a systemd user timer. For gpg
+   Google warns that it hasn't verified the app. It's your own app, so choose
+   Advanced > "Go to ...". `auth` saves the token to the `refresh_token` entry in pass,
+   replacing any old one. On a machine without a browser, run `auth --port 8765`, connect
+   with `ssh -L 8765:127.0.0.1:8765 <machine>`, and open the printed URL locally.
+   A big mailbox can take a while to copy the first time. If Google limits the
+   requests, the script waits and retries. If a run still fails, it saves its progress
+   and exits 1; rerun it (or let the timer) to resume. No archive is made until
+   every folder is complete.
+4. Schedule `backup_gmail.py run` daily with a systemd user timer. For gpg
    destinations that prompt for a passphrase, use a recipient key instead.
+
+Moving from an app password: after the first `auth`, delete `user`, `password` and `host`
+from the config, add the three new keys (`example-config` shows them), and revoke the old
+app password at https://myaccount.google.com/apppasswords. The existing state.json and
+mbox files carry over, so nothing is downloaded twice. Turn IMAP off in Gmail if
+nothing else uses it.
 
 
 RESTORE AND IMPORT
@@ -89,14 +109,16 @@ import argparse
 import base64
 import datetime as dt
 import fcntl
-import imaplib
+import hashlib
+import http.client
+import http.server
 import io
 import json
 import logging
 import os
 import re
+import secrets as pysecrets
 import shutil
-import ssl
 import subprocess
 import sys
 import tarfile
@@ -104,6 +126,10 @@ import tempfile
 import time
 import tomllib
 import typing as t
+import urllib.error
+import urllib.parse
+import urllib.request
+import webbrowser
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -114,20 +140,31 @@ XDG_STATE_HOME = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local" / 
 DEFAULT_CONFIG_PATH = XDG_CONFIG_HOME / "backup-gmail" / "config.toml"
 DEFAULT_STATE_DIR = XDG_STATE_HOME / "backup-gmail"
 
-IMAP_TIMEOUT_SECONDS = 120
-FETCH_BATCH = 500  # UIDs per message-id lookup
+AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
+TOKEN_URL = "https://oauth2.googleapis.com/token"
+API_URL = "https://gmail.googleapis.com/gmail/v1/users/me"
+SCOPE = "https://www.googleapis.com/auth/gmail.readonly"
+HTTP_TIMEOUT_SECONDS = 60
+HTTP_ATTEMPTS = 6
+AUTH_TIMEOUT_SECONDS = 600
+RATE_LIMIT_REASONS = {"rateLimitExceeded", "userRateLimitExceeded"}
+LIST_PAGE_SIZE = 500  # message ids per list request (the API maximum)
 STATE_SAVE_EVERY = 200  # messages between saves of state.json
 PROGRESS_LOG_SECONDS = 60
-SKIPPED_FLAGS = {"\\noselect", "\\nonexistent", "\\flagged", "\\important"}
-SPAM_TRASH_FLAGS = {"\\trash", "\\junk"}
+STATE_VERSION = 2
+# System labels by API id: (name shown, sort rank). Anything not here is a user label,
+# except the ones in IGNORED_LABELS, which are views of other folders.
+SYSTEM_LABELS = {"INBOX": ("INBOX", 0), "SENT": ("Sent Mail", 1), "DRAFT": ("Drafts", 2)}
+SPAM_TRASH_LABELS = {"SPAM": "Spam", "TRASH": "Trash"}
+IGNORED_LABELS = {"STARRED", "IMPORTANT", "UNREAD", "CHAT"}
 
 EXAMPLE_CONFIG = """\
 # backup-gmail config. Strings written as "pass:<entry>" are read from `pass` at runtime.
 
 [gmail]
-user = "you@gmail.com"
-password = "pass:backup-gmail/app-password"   # a Google app password, not your login
-host = "imap.gmail.com"
+client_id = "pass:backup-gmail/client-id"           # OAuth client of type "Desktop app"
+client_secret = "pass:backup-gmail/client-secret"
+refresh_token = "pass:backup-gmail/refresh-token"   # `backup_gmail.py auth` writes this entry
 include_spam_trash = false
 # Folders to skip, by name as shown by `backup_gmail.py folders`.
 exclude = []
@@ -239,9 +276,9 @@ class Destination:
 
 @dataclass
 class Config:
-    user: str
-    password: str  # may be a pass: reference
-    host: str
+    client_id: str  # these three may be pass: references
+    client_secret: str
+    refresh_token: str
     include_spam_trash: bool
     exclude: set[str]
     pass_timeout: float
@@ -290,9 +327,9 @@ def load_config(path: Path) -> Config:
                 )
             )
         config = Config(
-            user=gmail["user"],
-            password=gmail["password"],
-            host=gmail.get("host", "imap.gmail.com"),
+            client_id=gmail["client_id"],
+            client_secret=gmail["client_secret"],
+            refresh_token=gmail["refresh_token"],
             include_spam_trash=bool(gmail.get("include_spam_trash", False)),
             exclude=set(gmail.get("exclude", [])),
             pass_timeout=float(gmail.get("pass_timeout_seconds", 30)),
@@ -337,20 +374,37 @@ def load_config(path: Path) -> Config:
 class State:
     """JSON file recording what has been downloaded and whether it has been archived.
 
-    folders: {imap name: {"uidvalidity", "last_uid", "count"}}
+    folders: {folder name: {"count"}}
     seen:    Gmail message ids already stored in some mbox file
     dirty:   mail has arrived since the last archive was uploaded everywhere
     """
 
     def __init__(self, path: Path):
         self.path = path
-        self.data: dict[str, t.Any] = {"folders": {}, "seen": [], "dirty": False}
+        self.data: dict[str, t.Any] = {
+            "version": STATE_VERSION, "folders": {}, "seen": [], "dirty": False,
+        }  # fmt: skip
         if path.exists():
-            self.data.update(json.loads(path.read_text()))
+            self.data = {"version": 1, **json.loads(path.read_text())}  # v1 had no version key
+        if self.data["version"] < STATE_VERSION:
+            self._upgrade()
         self.seen: set[str] = set(self.data["seen"])
 
+    def _upgrade(self) -> None:
+        """Convert a state file written by the IMAP version of this script.
+
+        It stored IMAP's decimal X-GM-MSGID. The API's message ids are the same numbers in
+        hex, so mail that is already backed up is still recognised.
+        """
+        self.data["seen"] = [format(int(s), "x") for s in self.data["seen"] if s.isdigit()]
+        self.data["folders"] = {
+            name.removeprefix("[Gmail]/"): {"count": f.get("count", 0)}
+            for name, f in self.data["folders"].items()
+        }
+        self.data["version"] = STATE_VERSION
+
     def folder(self, name: str) -> dict[str, int]:
-        return self.data["folders"].setdefault(name, {"uidvalidity": 0, "last_uid": 0, "count": 0})
+        return self.data["folders"].setdefault(name, {"count": 0})
 
     def save(self) -> None:
         self.data["seen"] = sorted(self.seen)
@@ -361,86 +415,219 @@ class State:
 
 
 # --------------------------------------------------------------------------------------
+# Google sign-in
+# --------------------------------------------------------------------------------------
+
+
+def post_token(params: dict[str, str]) -> dict[str, t.Any]:
+    """Call Google's token endpoint."""
+    request = urllib.request.Request(TOKEN_URL, data=urllib.parse.urlencode(params).encode())
+    try:
+        with urllib.request.urlopen(request, timeout=HTTP_TIMEOUT_SECONDS) as response:
+            return json.load(response)
+    except urllib.error.HTTPError as e:
+        try:
+            body = json.loads(e.read())
+        except ValueError:
+            body = {}
+        error = body.get("error", f"HTTP {e.code}")
+        hint = ""
+        if error == "invalid_grant":
+            hint = (
+                ". The sign-in expired or was revoked: run `backup_gmail.py auth` again. If this "
+                'happens every week, set the OAuth app\'s status to "In production"'
+            )
+        raise BackupError(
+            f"Google sign-in failed: {error} {body.get('error_description', '')}".rstrip(" .") + hint
+        ) from None
+    except (OSError, http.client.HTTPException, ValueError) as e:
+        raise BackupError(f"Can't reach Google to sign in: {e}") from e
+
+
+def get_access_token(config: Config, secrets: Secrets) -> str:
+    return post_token(
+        {
+            "client_id": secrets.resolve(config.client_id),
+            "client_secret": secrets.resolve(config.client_secret),
+            "refresh_token": secrets.resolve(config.refresh_token),
+            "grant_type": "refresh_token",
+        }
+    )["access_token"]
+
+
+def make_auth_url(client_id: str, redirect_uri: str, verifier: str, state: str) -> str:
+    challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest())
+    return f"{AUTH_URL}?" + urllib.parse.urlencode(
+        {
+            "client_id": client_id,
+            "redirect_uri": redirect_uri,
+            "response_type": "code",
+            "scope": SCOPE,
+            "state": state,
+            "code_challenge": challenge.rstrip(b"=").decode(),
+            "code_challenge_method": "S256",
+            "access_type": "offline",
+            "prompt": "consent",  # always issue a refresh token, even if one exists
+        }
+    )
+
+
+class RedirectServer(http.server.HTTPServer):
+    """Receives the browser redirect that ends the sign-in."""
+
+    def __init__(self, port: int, state: str):
+        super().__init__(("127.0.0.1", port), RedirectHandler)
+        self.state = state
+        self.code: str | None = None
+        self.error: str | None = None
+
+    def wait(self, timeout: float) -> str:
+        deadline = time.monotonic() + timeout
+        while self.code is None and self.error is None:
+            self.timeout = deadline - time.monotonic()
+            if self.timeout <= 0:
+                raise BackupError("Timed out waiting for the Google sign-in")
+            self.handle_request()
+        if self.code is None:
+            raise BackupError(f"Google sign-in was refused: {self.error}")
+        return self.code
+
+
+class RedirectHandler(http.server.BaseHTTPRequestHandler):
+    server: RedirectServer
+    timeout = 10  # don't let an idle connection block the sign-in
+
+    def do_GET(self) -> None:
+        query = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(self.path).query))
+        if not pysecrets.compare_digest(
+            query.get("state", "").encode(), self.server.state.encode()
+        ) or not ("code" in query or "error" in query):
+            self.send_error(404)  # a favicon request, or not from our sign-in
+            return
+        self.server.code = query.get("code")
+        self.server.error = query.get("error")
+        text = "Signed in." if self.server.code else "Sign-in failed."
+        body = f"{text} You can close this tab and go back to the terminal.\n".encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, format: str, *args: t.Any) -> None:
+        pass  # the request line contains the authorization code
+
+
+# --------------------------------------------------------------------------------------
 # Gmail folders
 # --------------------------------------------------------------------------------------
 
 
-def decode_utf7(name: str) -> str:
-    """Decode an IMAP modified UTF-7 folder name ("&AOk-" -> "é")."""
-
-    def repl(m: re.Match) -> str:
-        if m.group(1) == "":
-            return "&"
-        b64 = m.group(1).replace(",", "/")
-        b64 += "=" * (-len(b64) % 4)
-        return base64.b64decode(b64).decode("utf-16-be")
-
-    return re.sub(r"&([^-]*)-", repl, name)
-
-
 @dataclass(frozen=True)
 class Folder:
-    name: str  # as the server knows it, for SELECT
-    flags: frozenset[str]
+    id: str | None  # the label id, or None for All Mail (every message)
+    display: str
     rank: int
 
     @property
-    def display(self) -> str:
-        return decode_utf7(self.name)
-
-    @property
     def filename(self) -> str:
-        label = self.display.removeprefix("[Gmail]/").replace("/", " - ")
+        label = self.display.replace("/", " - ")
         label = re.sub(r"[\x00-\x1f\\:*?\"<>|]", "_", label).strip(". ") or "_"
         return f"{label}.mbox"
 
 
-LIST_RE = re.compile(rb'\((?P<flags>[^)]*)\)\s+(?:"(?P<delim>[^"]*)"|NIL)\s+(?P<name>.+)$')
-
-
-def parse_list_line(line: bytes) -> tuple[frozenset[str], str] | None:
-    m = LIST_RE.match(line.strip())
-    if not m:
-        return None
-    name = m.group("name").decode("ascii", "replace")
-    if name.startswith('"') and name.endswith('"'):
-        name = re.sub(r"\\(.)", r"\1", name[1:-1])
-    flags = frozenset(f.lower() for f in m.group("flags").decode().split())
-    return flags, name
-
-
-def plan_folders(
-    entries: t.Iterable[bytes | tuple], include_spam_trash: bool, exclude: set[str]
-) -> list[Folder]:
+def plan_folders(labels: t.Iterable[dict], include_spam_trash: bool, exclude: set[str]) -> list[Folder]:
     """Folders to back up, in the order that decides which folder keeps each message."""
-    folders = []
-    for entry in entries:
-        if isinstance(entry, tuple):
-            entry = entry[0]
-        parsed = parse_list_line(entry) if isinstance(entry, bytes) else None
-        if parsed is None:
+    folders = [Folder(None, "All Mail", 3)]
+    for label in labels:
+        label_id, name = label["id"], label["name"]
+        if label_id in IGNORED_LABELS or label_id.startswith("CATEGORY_"):
             continue
-        flags, name = parsed
-        if flags & SKIPPED_FLAGS:
-            continue
-        if flags & SPAM_TRASH_FLAGS and not include_spam_trash:
-            continue
-        if name in exclude or decode_utf7(name) in exclude:
-            continue
-        if name.upper() == "INBOX":
-            rank = 0
-        elif "\\sent" in flags:
-            rank = 1
-        elif "\\all" in flags:
-            rank = 3
-        else:
-            rank = 2
-        folders.append(Folder(name, flags, rank))
+        if label_id in SPAM_TRASH_LABELS:
+            if not include_spam_trash:
+                continue
+            folders.append(Folder(label_id, SPAM_TRASH_LABELS[label_id], 2))
+        elif label_id in SYSTEM_LABELS:
+            folders.append(Folder(label_id, *SYSTEM_LABELS[label_id]))
+        elif label.get("type") == "user":
+            folders.append(Folder(label_id, name, 2))
+    folders = [f for f in folders if f.display not in exclude and f.id not in exclude]
     return sorted(folders, key=lambda f: (f.rank, f.display.lower()))
 
 
-def quote_mailbox(name: str) -> str:
-    return '"' + name.replace("\\", "\\\\").replace('"', '\\"') + '"'
+# --------------------------------------------------------------------------------------
+# Gmail API
+# --------------------------------------------------------------------------------------
+
+
+class NotFoundError(BackupError):
+    pass
+
+
+class GmailApi:
+    def __init__(self, access_token: str):
+        self._token = access_token
+
+    def get(self, path: str, **params: str) -> dict[str, t.Any]:
+        """GET one page, retrying rate limits, server errors and network failures."""
+        url = f"{API_URL}/{path}?{urllib.parse.urlencode(params)}"
+        request = urllib.request.Request(url, headers={"Authorization": f"Bearer {self._token}"})
+        for attempt in range(1, HTTP_ATTEMPTS + 1):
+            logger.debug("GET %s", url)
+            try:
+                with urllib.request.urlopen(request, timeout=HTTP_TIMEOUT_SECONDS) as response:
+                    return json.load(response)
+            except urllib.error.HTTPError as e:
+                message, reasons = self._error_details(e)
+                retry = e.code == 429 or e.code >= 500 or bool(reasons & RATE_LIMIT_REASONS)
+                if not retry:
+                    kind = NotFoundError if e.code == 404 else BackupError
+                    raise kind(f"Gmail API error {e.code}: {message}") from None
+                problem = f"HTTP {e.code}: {message}"
+            except (OSError, http.client.HTTPException, ValueError) as e:
+                problem = str(e)
+            if attempt < HTTP_ATTEMPTS:
+                logger.warning("%s; retrying", problem)
+                time.sleep(2 ** (attempt - 1))
+        raise BackupError(
+            f"Gmail API failed {HTTP_ATTEMPTS} times: {problem}. Progress is saved; rerun to resume."
+        )
+
+    @staticmethod
+    def _error_details(e: urllib.error.HTTPError) -> tuple[str, set[str]]:
+        try:
+            error = json.loads(e.read())["error"]
+            return error.get("message", e.reason), {
+                d.get("reason", "") for d in error.get("errors", [])
+            }
+        except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError, AttributeError):
+            return str(e.reason), set()
+
+    def list_labels(self) -> list[dict]:
+        return self.get("labels").get("labels", [])
+
+    def list_ids(self, folder: Folder) -> list[str]:
+        """Every message id in the folder, oldest first."""
+        params = {"maxResults": str(LIST_PAGE_SIZE), "fields": "messages/id,nextPageToken"}
+        if folder.id is not None:
+            params["labelIds"] = folder.id
+            params["includeSpamTrash"] = "true" if folder.id in SPAM_TRASH_LABELS else "false"
+        ids: list[str] = []
+        while True:
+            page = self.get("messages", **params)
+            ids += [m["id"] for m in page.get("messages", [])]
+            if not page.get("nextPageToken"):
+                return sorted(ids, key=lambda i: int(i, 16))
+            params["pageToken"] = page["nextPageToken"]
+
+    def get_raw(self, message_id: str) -> tuple[bytes, time.struct_time] | None:
+        """The message as sent, and when Gmail received it. None if it has been deleted."""
+        try:
+            msg = self.get(f"messages/{message_id}", format="raw", fields="raw,internalDate")
+        except NotFoundError:
+            return None
+        raw = base64.urlsafe_b64decode(msg["raw"] + "=" * (-len(msg["raw"]) % 4))
+        return raw, time.gmtime(int(msg["internalDate"]) / 1000)
 
 
 # --------------------------------------------------------------------------------------
@@ -448,8 +635,6 @@ def quote_mailbox(name: str) -> str:
 # --------------------------------------------------------------------------------------
 
 FROM_LINE_RE = re.compile(rb"^(>*From )", re.MULTILINE)
-UID_RE = re.compile(rb"\bUID (\d+)")
-MSGID_RE = re.compile(rb"X-GM-MSGID (\d+)")
 
 
 def mbox_entry(raw: bytes, received: time.struct_time | None) -> bytes:
@@ -468,34 +653,8 @@ class SyncStats:
     per_folder: dict[str, int] = field(default_factory=dict)
 
 
-def _fetch_ids(imap: t.Any, uids: list[int]) -> dict[int, str]:
-    """Map each UID to its Gmail message id."""
-    typ, data = imap.uid("FETCH", ",".join(map(str, uids)), "(X-GM-MSGID)")
-    if typ != "OK":
-        raise BackupError(f"IMAP FETCH of message ids failed: {data}")
-    ids: dict[int, str] = {}
-    for item in data:
-        head = item[0] if isinstance(item, tuple) else item
-        if not isinstance(head, bytes):
-            continue
-        uid, msgid = UID_RE.search(head), MSGID_RE.search(head)
-        if uid and msgid:
-            ids[int(uid.group(1))] = msgid.group(1).decode()
-    return ids
-
-
-def _fetch_body(imap: t.Any, uid: int) -> tuple[bytes, time.struct_time | None] | None:
-    typ, data = imap.uid("FETCH", str(uid), "(INTERNALDATE BODY.PEEK[])")
-    if typ != "OK":
-        raise BackupError(f"IMAP FETCH of UID {uid} failed: {data}")
-    for item in data:
-        if isinstance(item, tuple):
-            return item[1], imaplib.Internaldate2tuple(item[0])
-    return None  # the message was expunged between the search and the fetch
-
-
 def sync_mailbox(
-    imap: t.Any,
+    api: t.Any,
     folders: list[Folder],
     state: State,
     mail_dir: Path,
@@ -510,67 +669,43 @@ def sync_mailbox(
     if not dry_run:
         mail_dir.mkdir(parents=True, exist_ok=True)
 
-    try:
-        for folder in folders:
-            typ, _ = imap.select(quote_mailbox(folder.name), readonly=True)
-            if typ != "OK":
-                logger.warning("Can't open folder %s, skipping", folder.display)
-                continue
-            validity = int(imap.response("UIDVALIDITY")[1][0])
-            fstate = state.folder(folder.name)
-            if fstate["uidvalidity"] != validity:
-                # UIDs were renumbered. Start over: message ids prevent duplicates.
-                fstate.update(uidvalidity=validity, last_uid=0)
-            typ, data = imap.uid("SEARCH", None, f"UID {fstate['last_uid'] + 1}:*")
-            uids = sorted(u for u in map(int, data[0].split()) if u > fstate["last_uid"])
-            stats.per_folder[folder.display] = 0
-            logger.info("%s: %d message(s) to look at", folder.display, len(uids))
+    for folder in folders:
+        ids = api.list_ids(folder)
+        todo = [i for i in ids if i not in seen]
+        stats.duplicates += len(ids) - len(todo)
+        stats.per_folder[folder.display] = 0
+        logger.info("%s: %d message(s), %d to download", folder.display, len(ids), len(todo))
+        if dry_run:
+            seen.update(todo)
+            stats.new += len(todo)
+            stats.per_folder[folder.display] = len(todo)
+            continue
 
-            out = None if dry_run else open(mail_dir / folder.filename, "ab")
-            try:
-                for start in range(0, len(uids), FETCH_BATCH):
-                    batch = uids[start : start + FETCH_BATCH]
-                    ids = _fetch_ids(imap, batch)
-                    for uid in batch:
-                        msgid = ids.get(uid)
-                        if msgid is not None and msgid in seen:
-                            stats.duplicates += 1
-                        elif dry_run:
-                            seen.add(msgid or f"uid{uid}")
-                            stats.new += 1
-                            stats.per_folder[folder.display] += 1
-                        else:
-                            got = _fetch_body(imap, uid)
-                            if got is None:
-                                logger.warning("%s: UID %d vanished, skipping", folder.display, uid)
-                            else:
-                                assert out is not None
-                                out.write(mbox_entry(*got))
-                                if msgid is not None:
-                                    seen.add(msgid)
-                                fstate["count"] += 1
-                                stats.new += 1
-                                stats.per_folder[folder.display] += 1
-                                state.data["dirty"] = True
-                                since_save += 1
-                        if not dry_run:
-                            fstate["last_uid"] = uid
-                        if since_save >= STATE_SAVE_EVERY:
-                            _checkpoint(out, state)
-                            since_save = 0
-                        if time.monotonic() - last_log > progress_seconds:
-                            logger.info("%s: %d new so far", folder.display, stats.new)
-                            last_log = time.monotonic()
-            finally:
-                if out is not None:
+        fstate = state.folder(folder.display)
+        out = open(mail_dir / folder.filename, "ab")
+        try:
+            for message_id in todo:
+                got = api.get_raw(message_id)
+                if got is None:
+                    logger.warning("%s: message %s vanished, skipping", folder.display, message_id)
+                else:
+                    out.write(mbox_entry(*got))
+                    seen.add(message_id)
+                    fstate["count"] += 1
+                    stats.new += 1
+                    stats.per_folder[folder.display] += 1
+                    state.data["dirty"] = True
+                    since_save += 1
+                if since_save >= STATE_SAVE_EVERY:
                     _checkpoint(out, state)
                     since_save = 0
-                    out.close()
-    except (imaplib.IMAP4.error, OSError) as e:
-        raise BackupError(
-            f"IMAP connection failed: {e}. Progress is saved; rerun to resume "
-            "(Google caps IMAP downloads at about 2.5 GB/day)."
-        ) from e
+                if time.monotonic() - last_log > progress_seconds:
+                    logger.info("%s: %d new so far", folder.display, stats.new)
+                    last_log = time.monotonic()
+        finally:
+            _checkpoint(out, state)
+            since_save = 0
+            out.close()
     return stats
 
 
@@ -580,30 +715,12 @@ def _checkpoint(out: t.BinaryIO, state: State) -> None:
     state.save()
 
 
-def connect(config: Config, secrets: Secrets) -> imaplib.IMAP4_SSL:
-    password = secrets.resolve(config.password)
-    try:
-        imap = imaplib.IMAP4_SSL(
-            config.host, timeout=IMAP_TIMEOUT_SECONDS, ssl_context=ssl.create_default_context()
-        )
-        imap.login(secrets.resolve(config.user), password)
-    except imaplib.IMAP4.error as e:
-        raise BackupError(
-            f"Gmail login failed: {e}. Use an app password, and check IMAP is enabled."
-        ) from e
-    except OSError as e:
-        raise BackupError(f"Can't connect to {config.host}: {e}") from e
-    return imap
+def connect(config: Config, secrets: Secrets) -> GmailApi:
+    return GmailApi(get_access_token(config, secrets))
 
 
-def list_folders(imap: t.Any, config: Config) -> list[Folder]:
-    typ, data = imap.list()
-    if typ != "OK":
-        raise BackupError(f"IMAP LIST failed: {data}")
-    folders = plan_folders(data, config.include_spam_trash, config.exclude)
-    if not folders:
-        raise BackupError("No folders to back up")
-    return folders
+def list_folders(api: t.Any, config: Config) -> list[Folder]:
+    return plan_folders(api.list_labels(), config.include_spam_trash, config.exclude)
 
 
 # --------------------------------------------------------------------------------------
@@ -643,7 +760,6 @@ def build_archive(config: Config, secrets: Secrets, mail_dir: Path, out_path: Pa
     stem = out_path.name.removesuffix("." + config.extension)
     manifest = {
         "created": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
-        "account": secrets.resolve(config.user),
         "format": "mboxrd, one file per Gmail folder",
         "files": {f.name: f.stat().st_size for f in files},
     }
@@ -803,12 +919,43 @@ def check_tools(config: Config) -> None:
 # --------------------------------------------------------------------------------------
 
 
-def cmd_folders(config: Config, secrets: Secrets) -> int:
-    imap = connect(config, secrets)
+def cmd_auth(config: Config, secrets: Secrets, port: int) -> int:
+    client_id = secrets.resolve(config.client_id)
+    client_secret = secrets.resolve(config.client_secret)
+    verifier, state = pysecrets.token_urlsafe(64), pysecrets.token_urlsafe(32)
     try:
-        folders = list_folders(imap, config)
-    finally:
-        imap.logout()
+        server = RedirectServer(port, state)
+    except OSError as e:
+        raise BackupError(f"Can't listen on port {port}: {e}") from e
+    with server:
+        redirect_uri = f"http://127.0.0.1:{server.server_port}"
+        url = make_auth_url(client_id, redirect_uri, verifier, state)
+        print(f"Sign in with the account to back up:\n\n{url}\n", flush=True)
+        webbrowser.open(url)
+        code = server.wait(AUTH_TIMEOUT_SECONDS)
+    token = post_token(
+        {
+            "client_id": client_id,
+            "client_secret": client_secret,
+            "code": code,
+            "code_verifier": verifier,
+            "grant_type": "authorization_code",
+            "redirect_uri": redirect_uri,
+        }
+    ).get("refresh_token")
+    if not token:
+        raise BackupError("Google didn't return a refresh token")
+    if config.refresh_token.startswith("pass:"):
+        entry = config.refresh_token.removeprefix("pass:")
+        run_cmd(["pass", "insert", "--multiline", "--force", entry], check=True, stdin=token + "\n")
+        logger.info("Signed in. Saved the refresh token to pass entry '%s'", entry)
+    else:
+        print(f"Signed in. Set this in the config:\n\nrefresh_token = {json.dumps(token)}")
+    return 0
+
+
+def cmd_folders(config: Config, secrets: Secrets) -> int:
+    folders = list_folders(connect(config, secrets), config)
     print("Backed up in this order; each message is kept in the first folder that has it:")
     for i, f in enumerate(folders, 1):
         print(f"  {i:2}. {f.display:40} -> {f.filename}")
@@ -817,12 +964,9 @@ def cmd_folders(config: Config, secrets: Secrets) -> int:
 
 def cmd_run(config: Config, state: State, secrets: Secrets, state_dir: Path, args) -> int:
     check_tools(config)
-    imap = connect(config, secrets)
-    try:
-        folders = list_folders(imap, config)
-        stats = sync_mailbox(imap, folders, state, state_dir / "mail", dry_run=args.dry_run)
-    finally:
-        imap.logout()
+    api = connect(config, secrets)
+    folders = list_folders(api, config)
+    stats = sync_mailbox(api, folders, state, state_dir / "mail", dry_run=args.dry_run)
     for name, n in stats.per_folder.items():
         if n:
             logger.info("  %-40s %d new", name, n)
@@ -875,6 +1019,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("-v", "--verbose", action="store_true", help="log every command")
     sub = parser.add_subparsers(dest="command", required=True)
 
+    auth = sub.add_parser("auth", help="sign in to Google and store the refresh token")
+    auth.add_argument("--port", type=int, default=0, help="local port for the sign-in (default: any)")
     run = sub.add_parser("run", help="download new mail, archive, encrypt, upload")
     run.add_argument("--dry-run", action="store_true", help="count new mail and write nothing")
     run.add_argument("--force", action="store_true", help="archive and upload even if nothing is new")
@@ -903,6 +1049,8 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_restore(args.archive, args.dest, args.identity)
         config = load_config(args.config)
         secrets = Secrets(config.pass_timeout)
+        if args.command == "auth":
+            return cmd_auth(config, secrets, args.port)
         if args.command == "folders":
             return cmd_folders(config, secrets)
 
