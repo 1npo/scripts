@@ -8,7 +8,7 @@
 Downloads NordVPN's OpenVPN configs when the chosen server's config is missing. Reads the
 service credentials from the NORD_USER and NORD_PASS environment variables.
 
-Test: none yet
+Test: uv run --with requests --with pytest pytest tests/unit/scripts/test_ovpn.py
 """
 
 import argparse
@@ -168,7 +168,7 @@ def main(args: list | None = None):
     parser.add_argument("--bin-path", action="store", default=DEFAULT_OVPN_BIN_PATH)
 
     if args:
-        params = parser.parse_args()
+        params = parser.parse_args(args)
         server_name = params.server
         use_tcp = params.tcp
         temp_dir = params.temp_dir
