@@ -71,7 +71,7 @@ Stand-alone Storage Boxes are ordered and managed only in the [Hetzner Console](
    | SSH Support | **On** (this opens port 23) |
    | External Reachability | **On** (required to connect from outside Hetzner's network) |
    | Other protocols (Samba, WebDAV) | Off |
-   | Name | `nas-backup` |
+   | Name | `backup-nas` |
 
 3. Choose **Create & Buy now**.
 4. Store the main account's details:
@@ -111,7 +111,7 @@ The backup job logs in as a sub-account that can only see its own directory. A l
 
    | Field | Value |
    |---|---|
-   | Directory | `nas-backup` |
+   | Directory | `backup-nas` |
    | Read-only | Off (restic needs to write) |
    | SSH Support | **On** |
    | External Reachability | **On** |
@@ -122,8 +122,8 @@ The backup job logs in as a sub-account that can only see its own directory. A l
 3. Store its details:
 
    ```sh
-   pass insert hetzner/storage-box/nas-backup/username   # uXXXXX-sub1
-   pass insert hetzner/storage-box/nas-backup/password
+   pass insert hetzner/storage-box/backup-nas/username   # uXXXXX-sub1
+   pass insert hetzner/storage-box/backup-nas/password
    ```
 
 Sub-accounts share the box's 5 TB. If you ever delete this sub-account, you must delete it before its directory can be removed.
@@ -135,13 +135,13 @@ Run these on the machine that runs the backups (`globule`).
 1. Create a dedicated key with no passphrase. The backup job runs unattended, and the key only reaches encrypted data in one directory.
 
    ```sh
-   ssh-keygen -t ed25519 -f ~/.ssh/nas_backup_hetzner -N '' -C nas-backup@globule
+   ssh-keygen -t ed25519 -f ~/.ssh/backup_nas_hetzner -N '' -C backup-nas@globule
    ```
 
 2. Install it on the sub-account. This asks for the sub-account's password once:
 
    ```sh
-   cat ~/.ssh/nas_backup_hetzner.pub \
+   cat ~/.ssh/backup_nas_hetzner.pub \
      | ssh -p 23 uXXXXX-sub1@uXXXXX-sub1.your-storagebox.de install-ssh-key
    ```
 
@@ -150,24 +150,24 @@ Run these on the machine that runs the backups (`globule`).
 3. Add a host alias to `~/.ssh/config`. restic and `backup_nas.py` use this alias, so the port and key never appear in the repository URL:
 
    ```text
-   Host nas-backup-hetzner
+   Host backup-nas-hetzner
        HostName uXXXXX-sub1.your-storagebox.de
        User uXXXXX-sub1
        Port 23
-       IdentityFile ~/.ssh/nas_backup_hetzner
+       IdentityFile ~/.ssh/backup_nas_hetzner
        IdentitiesOnly yes
    ```
 
 4. Load the key into ssh-agent. Repeat this after every reboot of `globule`. `backup_nas.py` checks for the key and emails you this command if it's missing.
 
    ```sh
-   ssh-add ~/.ssh/nas_backup_hetzner
+   ssh-add ~/.ssh/backup_nas_hetzner
    ```
 
 5. Test the login with a password prompt ruled out:
 
    ```sh
-   ssh -o BatchMode=yes nas-backup-hetzner ls
+   ssh -o BatchMode=yes backup-nas-hetzner ls
    ```
 
    This prints the directory listing (empty for a new sub-account) and exits. If the host key prompt appears, accept it once.
@@ -177,10 +177,10 @@ Run these on the machine that runs the backups (`globule`).
 1. Put the repository location and the backup secrets in `pass`. The repository path is **relative** (`restic`, with no leading slash), because only the sub-account's home directory is writable.
 
    ```sh
-   pass insert nas-backup/hetzner/repository   # sftp:nas-backup-hetzner:restic
-   pass insert nas-backup/restic-password      # long random passphrase
-   pass insert nas-backup/email/from
-   pass insert nas-backup/email/to
+   pass insert backup-nas/hetzner/repository   # sftp:backup-nas-hetzner:restic
+   pass insert backup-nas/restic-password      # long random passphrase
+   pass insert backup-nas/email/from
+   pass insert backup-nas/email/to
    ```
 
    Without the restic password, the backups can never be decrypted, and Hetzner can't help. Keep copies in `pass` and Bitwarden on more than one machine.
@@ -188,11 +188,11 @@ Run these on the machine that runs the backups (`globule`).
 2. Write the config, if encamp hasn't already stowed it:
 
    ```sh
-   mkdir -p ~/.config/nas-backup
-   backup_nas.py example-config > ~/.config/nas-backup/config.toml
+   mkdir -p ~/.config/backup-nas
+   backup_nas.py example-config > ~/.config/backup-nas/config.toml
    ```
 
-   Set `[source] path` to the NAS share, and keep the `hetzner` repo block that points at `pass:nas-backup/hetzner/repository` and `~/.ssh/nas_backup_hetzner`.
+   Set `[source] path` to the NAS share, and keep the `hetzner` repo block that points at `pass:backup-nas/hetzner/repository` and `~/.ssh/backup_nas_hetzner`.
 
 3. Create the repository. This is safe to run again: it skips repositories that already exist.
 
@@ -226,7 +226,7 @@ backup_nas.py restic hetzner restore latest --target /tmp/restore --include /mnt
 You can also check how much of the box is used, from Hetzner's side:
 
 ```sh
-ssh nas-backup-hetzner df
+ssh backup-nas-hetzner df
 ```
 
 This number runs slightly above `backup_nas.py status`, because Hetzner's snapshots hold onto data that restic has pruned.
@@ -240,8 +240,8 @@ If `globule` is gone, you need only the restic password and access to your Hetzn
 3. Run restic directly:
 
 ```sh
-export RESTIC_REPOSITORY=sftp:nas-backup-hetzner:restic
-export RESTIC_PASSWORD="$(pass nas-backup/restic-password)"
+export RESTIC_REPOSITORY=sftp:backup-nas-hetzner:restic
+export RESTIC_PASSWORD="$(pass backup-nas/restic-password)"
 restic snapshots
 restic restore latest --target ~/restore
 ```
