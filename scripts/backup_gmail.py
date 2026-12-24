@@ -35,7 +35,8 @@ How it works
 
 Requirements: Python 3.11+, age or gpg, and rclone and/or rsync if you use them.
 `pass` is needed only if the config uses "pass:<entry>" strings. Those are replaced at
-runtime with the first line of `pass show <entry>`, so the config holds no secrets.
+runtime with the first line of `pass show <entry>` (the whole entry for `credentials`),
+so the config holds no secrets.
 
 Config:  ~/.config/backup-gmail/config.toml  (`example-config` prints one)
 State:   ~/.local/state/backup-gmail/        (mbox files, state.json, archives)
@@ -51,12 +52,12 @@ SETUP
         "External", then publish the app so its status is "In production". Don't leave it
         in "Testing": Google expires those sign-ins after 7 days. You don't need to submit
         it for verification for your own use. (On Google Workspace, choose "Internal".)
-     c. Create an OAuth client of type "Desktop app", and store its id and secret:
-            pass insert backup-gmail/client-id
-            pass insert backup-gmail/client-secret
+     c. Create an OAuth client of type "Desktop app", download its JSON file, and keep
+        it in pass (or point `credentials` at the file itself):
+            pass insert -m gcp/backup-scripts.json < client_secret_<id>.json
    If you also use backup_gcal.py, you can use the same project and OAuth client for
-   both: enable the Calendar API too, and point both configs at the same client-id and
-   client-secret entries. Each script still keeps its own refresh token.
+   both: enable the Calendar API too, and point both configs at the same
+   `credentials`. Each script still keeps its own refresh token.
 2. Create an encryption key and keep the private half OFF this machine:
        age-keygen -o gmail-backup.key     # prints the public key (age1...)
    Put the public key in `[encryption] recipients`. Anyone with the private key
@@ -79,7 +80,7 @@ SETUP
    destinations that prompt for a passphrase, use a recipient key instead.
 
 Moving from an app password: after the first `auth`, delete `user`, `password` and `host`
-from the config, add the three new keys (`example-config` shows them), and revoke the old
+from the config, add the new keys (`example-config` shows them), and revoke the old
 app password at https://myaccount.google.com/apppasswords. The existing state.json and
 mbox files carry over, so nothing is downloaded twice. Turn IMAP off in Gmail if
 nothing else uses it.
@@ -162,8 +163,9 @@ EXAMPLE_CONFIG = """\
 # backup-gmail config. Strings written as "pass:<entry>" are read from `pass` at runtime.
 
 [gmail]
-client_id = "pass:backup-gmail/client-id"           # OAuth client of type "Desktop app"
-client_secret = "pass:backup-gmail/client-secret"
+# The JSON file downloaded for an OAuth client of type "Desktop app":
+# a "pass:<entry>" holding the whole file, or the file's path.
+credentials = "pass:gcp/backup-scripts.json"
 refresh_token = "pass:backup-gmail/refresh-token"   # `backup_gmail.py auth` writes this entry
 include_spam_trash = false
 # Folders to skip, by name as shown by `backup_gmail.py folders`.
@@ -245,7 +247,22 @@ class Secrets:
             self._cache[entry] = self._read(entry)
         return self._cache[entry]
 
+    def document(self, value: str) -> str:
+        """The whole of a "pass:<entry>" entry, or of the file at a path."""
+        if value.startswith("pass:"):
+            return self._show(value.removeprefix("pass:"))
+        try:
+            return Path(value).expanduser().read_text()
+        except (OSError, UnicodeDecodeError) as e:
+            raise BackupError(f"Can't read {value}: {e}") from e
+
     def _read(self, entry: str) -> str:
+        lines = self._show(entry).splitlines()
+        if not lines or not lines[0]:
+            raise BackupError(f"pass entry '{entry}' is empty")
+        return lines[0]
+
+    def _show(self, entry: str) -> str:
         try:
             proc = run_cmd(["pass", "show", entry], timeout=self.timeout)
         except subprocess.TimeoutExpired:
@@ -254,10 +271,7 @@ class Secrets:
             ) from None
         if proc.returncode != 0:
             raise BackupError(f"`pass show {entry}` failed: {proc.stderr.strip()}")
-        lines = proc.stdout.splitlines()
-        if not lines or not lines[0]:
-            raise BackupError(f"pass entry '{entry}' is empty")
-        return lines[0]
+        return proc.stdout
 
 
 # --------------------------------------------------------------------------------------
@@ -276,9 +290,8 @@ class Destination:
 
 @dataclass
 class Config:
-    client_id: str  # these three may be pass: references
-    client_secret: str
-    refresh_token: str
+    credentials: str  # pass: reference or path of the OAuth client's JSON file
+    refresh_token: str  # may be a pass: reference
     include_spam_trash: bool
     exclude: set[str]
     pass_timeout: float
@@ -327,8 +340,7 @@ def load_config(path: Path) -> Config:
                 )
             )
         config = Config(
-            client_id=gmail["client_id"],
-            client_secret=gmail["client_secret"],
+            credentials=gmail["credentials"],
             refresh_token=gmail["refresh_token"],
             include_spam_trash=bool(gmail.get("include_spam_trash", False)),
             exclude=set(gmail.get("exclude", [])),
@@ -444,11 +456,25 @@ def post_token(params: dict[str, str]) -> dict[str, t.Any]:
         raise BackupError(f"Can't reach Google to sign in: {e}") from e
 
 
+def read_client(credentials: str, secrets: Secrets) -> tuple[str, str]:
+    """The client id and secret in the JSON file downloaded for a Desktop app client."""
+    text = secrets.document(credentials)
+    try:
+        client = json.loads(text)["installed"]
+        return client["client_id"], client["client_secret"]
+    except (ValueError, KeyError, TypeError):
+        # The content isn't quoted: it holds the client secret.
+        raise BackupError(
+            f"{credentials} isn't the JSON file of an OAuth client of type \"Desktop app\""
+        ) from None
+
+
 def get_access_token(config: Config, secrets: Secrets) -> str:
+    client_id, client_secret = read_client(config.credentials, secrets)
     return post_token(
         {
-            "client_id": secrets.resolve(config.client_id),
-            "client_secret": secrets.resolve(config.client_secret),
+            "client_id": client_id,
+            "client_secret": client_secret,
             "refresh_token": secrets.resolve(config.refresh_token),
             "grant_type": "refresh_token",
         }
@@ -920,8 +946,7 @@ def check_tools(config: Config) -> None:
 
 
 def cmd_auth(config: Config, secrets: Secrets, port: int) -> int:
-    client_id = secrets.resolve(config.client_id)
-    client_secret = secrets.resolve(config.client_secret)
+    client_id, client_secret = read_client(config.credentials, secrets)
     verifier, state = pysecrets.token_urlsafe(64), pysecrets.token_urlsafe(32)
     try:
         server = RedirectServer(port, state)

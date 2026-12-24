@@ -21,6 +21,7 @@ import logging
 import os
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -29,12 +30,22 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
+from unittest import mock
 
 SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "backup_gcal.py"
 spec = importlib.util.spec_from_file_location("backup_gcal", SCRIPT)
 bg = importlib.util.module_from_spec(spec)
 sys.modules["backup_gcal"] = bg
 spec.loader.exec_module(bg)
+
+
+def client_file(test: unittest.TestCase, content: str | None = None) -> str:
+    """A downloaded OAuth client file, removed after the test."""
+    folder = tempfile.TemporaryDirectory()
+    test.addCleanup(folder.cleanup)
+    path = Path(folder.name) / "client.json"
+    path.write_text(content or json.dumps({"installed": {"client_id": "cid", "client_secret": "sec"}}))
+    return str(path)
 
 NY = "America/New_York"
 
@@ -290,13 +301,13 @@ class TestIcs(unittest.TestCase):
 
 
 class TestAuth(GoogleTestCase):
-    CONFIG = 'client_id = "cid"\nclient_secret = "sec"\nrefresh_token = "{}"\n'
+    CONFIG = 'credentials = "{}"\nrefresh_token = "{}"\n'
 
     def sign_in(self, refresh_token, **redirect):
         """Run `auth`, playing the browser. Returns (exit code, auth URL query, stdout)."""
         config = self.tmp / "config.toml"
         config.write_text(
-            "[gcal]\n" + self.CONFIG.format(refresh_token)
+            "[gcal]\n" + self.CONFIG.format(client_file(self), refresh_token)
             + '[encryption]\nmethod = "age"\nrecipients = ["age1x"]\n'
             + '[[destinations]]\nname = "d"\ntype = "local"\npath = "/x"\n'
         )  # fmt: skip
@@ -381,8 +392,7 @@ class TestEndToEnd(GoogleTestCase):
         self.config = self.tmp / "config.toml"
         self.config.write_text(f"""
 [gcal]
-client_id = "cid"
-client_secret = "sec"
+credentials = "{client_file(self)}"
 refresh_token = "refresh"
 [encryption]
 method = "gpg"
@@ -460,7 +470,7 @@ path = "{self.share}"
 
 def config_for(**over):
     raw = dict(
-        client_id="c", client_secret="s", refresh_token="r", exclude=set(), pass_timeout=1,
+        credentials="client.json", refresh_token="r", exclude=set(), pass_timeout=1,
         method="age", recipients=["age1abc"], recipients_file=None, passphrase=None, prefix="gcal",
         compress_level=1, keep_last=2, keep_local=False, skip_if_unchanged=True, destinations=[],
     )  # fmt: skip
@@ -520,8 +530,43 @@ class TestConfig(unittest.TestCase):
         self.assertEqual((config.prefix, config.keep_last), ("gcal", 30))
 
     def test_missing_key(self):
-        with self.assertRaisesRegex(bg.BackupError, "client_id"):
-            self.load(bg.EXAMPLE_CONFIG.replace("client_id", "client"))
+        with self.assertRaisesRegex(bg.BackupError, "credentials"):
+            self.load(bg.EXAMPLE_CONFIG.replace("credentials =", "client ="))
+
+
+class TestReadClient(unittest.TestCase):
+    def test_downloaded_file_returns_id_and_secret(self):
+        path = client_file(self)
+
+        client = bg.read_client(path, bg.Secrets())
+
+        self.assertEqual(client, ("cid", "sec"))
+
+    def test_pass_entry_is_read_whole(self):
+        entry = json.dumps({"installed": {"client_id": "cid", "client_secret": "sec"}}, indent=2)
+        done = subprocess.CompletedProcess([], 0, stdout=entry + "\n", stderr="")
+
+        with mock.patch.object(bg, "run_cmd", return_value=done) as run_cmd:
+            client = bg.read_client("pass:gcp/client.json", bg.Secrets())
+
+        self.assertEqual(client, ("cid", "sec"))
+        self.assertEqual(run_cmd.call_args.args[0], ["pass", "show", "gcp/client.json"])
+
+    def test_missing_file_raises_backup_error(self):
+        with self.assertRaisesRegex(bg.BackupError, "Can't read"):
+            bg.read_client("/nonexistent/client.json", bg.Secrets())
+
+    def test_invalid_json_raises_backup_error(self):
+        path = client_file(self, "not json")
+
+        with self.assertRaisesRegex(bg.BackupError, "Desktop app"):
+            bg.read_client(path, bg.Secrets())
+
+    def test_web_client_raises_backup_error(self):
+        path = client_file(self, json.dumps({"web": {"client_id": "cid", "client_secret": "sec"}}))
+
+        with self.assertRaisesRegex(bg.BackupError, "Desktop app"):
+            bg.read_client(path, bg.Secrets())
 
 
 if __name__ == "__main__":
