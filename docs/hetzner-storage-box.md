@@ -217,19 +217,19 @@ Run these on the machine that runs the backups (`globule`).
 ## 7. Check on it and restore
 
 ```sh
-backup_nas.py status                               # last snapshot, size, last prune and check
+backup_nas.py status                               # last snapshot, sizes, last prune and check
 backup_nas.py restic hetzner snapshots             # every snapshot
 backup_nas.py restic hetzner ls latest             # files in the newest snapshot
 backup_nas.py restic hetzner restore latest --target /tmp/restore --include /mnt/net/apothiki/media/Photos
 ```
 
-You can also check how much of the box is used, from Hetzner's side:
+`status` shows the repository's size and, separately, how much of the box is used, as reported by `df` on the box. To run that yourself:
 
 ```sh
 ssh backup-nas-hetzner df
 ```
 
-This number runs slightly above `backup_nas.py status`, because Hetzner's snapshots hold onto data that restic has pruned.
+Snapshots also take up space on the box. Hetzner Console shows the most reliable usage figure.
 
 ### From a new machine
 

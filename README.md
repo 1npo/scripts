@@ -19,7 +19,7 @@ Run these from the repository root, after [installing](#install). Each script li
 ```sh
 scripts/backup_gmail.py example-config     # print a commented config to start from
 scripts/backup_gcal.py run --dry-run       # count events, write nothing
-scripts/backup_nas.py status               # latest snapshot and size of each repository
+scripts/backup_nas.py status               # latest snapshot, size and disk usage of each repository
 scripts/backup_youtube.py --list           # list your playlists
 scripts/ovpn.py --tcp                      # connect over TCP instead of UDP
 ```

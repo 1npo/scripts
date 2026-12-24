@@ -575,6 +575,25 @@ def ssh_key_loaded(key: Path) -> bool:
     return agent.returncode == 0 and fingerprint in agent.stdout
 
 
+def disk_usage(repository: str) -> tuple[int, int] | None:
+    """(used, total) bytes of the disk holding an SFTP repository, from `df` over SSH.
+
+    Returns None if the repository isn't `sftp:host:path` or the server can't run df.
+    """
+    scheme, _, rest = repository.partition(":")
+    host, sep, _ = rest.partition(":")
+    if scheme != "sftp" or not sep or rest.startswith("//"):
+        return None
+    try:
+        proc = run_cmd(["ssh", "-o", "BatchMode=yes", host, "df", "-m"], timeout=60)
+        if proc.returncode != 0:
+            return None
+        fields = proc.stdout.splitlines()[-1].split()
+        return int(fields[2]) * 2**20, int(fields[1]) * 2**20
+    except (subprocess.TimeoutExpired, IndexError, ValueError):
+        return None
+
+
 # --------------------------------------------------------------------------------------
 # Email
 # --------------------------------------------------------------------------------------
@@ -802,11 +821,16 @@ def cmd_status(config: Config, state: State, secrets: Secrets) -> int:
             status = 1
             continue
         when = latest["time"][:19].replace("T", " ") if latest else "never"
-        pct = 100 * size / config.alert_bytes
+        usage = disk_usage(restic.repository)
+        if usage and usage[1]:
+            used, total = usage
+            disk = f"{fmt_bytes(used)} of {fmt_bytes(total)} used ({100 * used / total:.0f}%)"
+        else:
+            disk = "unavailable"
         repo_state = state.repo(repo.name)
         print(
-            f"{repo.name}: last snapshot {when}, size {fmt_bytes(size)} ({pct:.0f}% of "
-            f"{fmt_bytes(config.alert_bytes)}), last prune {repo_state.get('last_prune', 'never')}, "
+            f"{repo.name}: last snapshot {when}, repository size {fmt_bytes(size)}, "
+            f"disk {disk}, last prune {repo_state.get('last_prune', 'never')}, "
             f"last check {repo_state.get('last_check', 'never')}"
         )
     return status
