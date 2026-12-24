@@ -1,6 +1,6 @@
 # scripts
 
-Personal Python command-line scripts for encrypted backups (Gmail, Google Calendar, a NAS share), YouTube playlist downloads and NordVPN connections.
+My unsorted collection of useful scripts and code snippets.
 
 ## Scripts
 
