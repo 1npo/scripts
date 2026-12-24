@@ -1,6 +1,6 @@
 # scripts
 
-My unsorted collection of useful scripts and code snippets.
+My unsorted collection of useful scripts and code snippets
 
 ## Scripts
 
