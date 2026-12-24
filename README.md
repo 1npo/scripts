@@ -24,7 +24,7 @@ scripts/backup_youtube.py --list           # list your playlists
 scripts/ovpn.py --tcp                      # connect over TCP instead of UDP
 ```
 
-Apart from `example-config`, these need setup first: a config file and credentials for the backup scripts, YouTube cookies for `backup_youtube.py`, and the `NORD_USER` and `NORD_PASS` environment variables for `ovpn.py`. The docstring at the top of each script describes what it needs. For the NAS backup destination, see [Hetzner Storage Box for restic backups](docs/hetzner-storage-box.md).
+Apart from `example-config`, these need setup first: a config file and credentials for the backup scripts, YouTube cookies for `backup_youtube.py`, and the `NORD_USER` and `NORD_PASS` environment variables for `ovpn.py`. The docstring at the top of each script describes what it needs. For full setup guides, see [Gmail and Google Calendar backups](docs/google-backups.md) and, for the NAS backup destination, [Hetzner Storage Box for restic backups](docs/hetzner-storage-box.md).
 
 ## Install
 
