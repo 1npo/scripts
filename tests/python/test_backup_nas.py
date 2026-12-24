@@ -203,7 +203,7 @@ class ConfigTest(unittest.TestCase):
         self.assertEqual([r.name for r in config.repos], ["hetzner"])
         self.assertEqual(config.alert_bytes, 5 * TB)
         self.assertEqual(config.step_bytes, 10 * GB)
-        self.assertEqual(config.repos[0].ssh_key, Path("~/.ssh/backup_nas_hetzner").expanduser())
+        self.assertEqual(config.repos[0].ssh_key, Path("~/.ssh/id_hetzner_backup").expanduser())
 
     def test_missing_key_is_reported(self):
         with self.assertRaisesRegex(nb.BackupError, "'source'"):
