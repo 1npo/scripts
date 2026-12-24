@@ -5,13 +5,15 @@
 # ///
 """Tests for scripts/backup_nas.py. Run from the repo root: uv run tests/python/test_backup_nas.py
 
-restic, pass, ssh-add and ssh-keygen are faked at the script's run_cmd/stream_cmd seam,
+restic, pass, ssh, ssh-add and ssh-keygen are faked at the script's run_cmd/stream_cmd seam,
 so nothing here touches a real repository, password store or agent.
 """
 
 import argparse
+import contextlib
 import datetime as dt
 import importlib.util
+import io
 import json
 import subprocess
 import sys
@@ -49,6 +51,9 @@ class FakeWorld:
         self.backup_summary = {"message_type": "summary", "files_new": 2, "files_changed": 1, "data_added": 5000, "snapshot_id": "b" * 64}
         self.backup_exit = 0
         self.removed_files = 3
+        # 2 TiB used of 10 TiB, in the MiB that `df -m` prints.
+        self.df_output = "Filesystem 1M-blocks Used Avail Capacity Mounted on\nu1 10485760 2097152 8388608 20% /home\n"
+        self.df_exit = 0
 
     def restic_cmd(self, args):
         rest = args[1:]
@@ -70,6 +75,8 @@ class FakeWorld:
             return done(args, f"256 {FINGERPRINT} nick@globule (ED25519)\n")
         if prog == "ssh-add":
             return done(args, f"256 {self.agent_keys} key (ED25519)\n" if self.agent_keys else "", 0 if self.agent_keys else 1)
+        if prog == "ssh":
+            return done(args, self.df_output, self.df_exit)
         assert prog == "restic", args
         sub = self.restic_cmd(args)
         match sub[0]:
@@ -359,6 +366,28 @@ class InitTest(WorldTestCase):
         self.world.repo_exists = False
         self.assertEqual(nb.cmd_init(make_config(self.source), nb.Secrets(30)), 0)
         self.assertIn("init", self.world.restic_subcommands())
+
+
+class StatusTest(WorldTestCase):
+    def status(self):
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(nb.cmd_status(make_config(self.source), self.state, nb.Secrets(30)), 0)
+        return out.getvalue()
+
+    def test_shows_disk_usage_from_server(self):
+        out = self.status()
+        self.assertIn("disk 2.20 TB of 11.00 TB used (20%)", out)
+        self.assertIn(["ssh", "-o", "BatchMode=yes", "alias", "df", "-m"], self.world.calls)
+
+    def test_df_failure_still_reports_repository(self):
+        self.world.df_exit = 1
+        out = self.status()
+        self.assertIn("repository size 2.00 TB, disk unavailable", out)
+
+    def test_non_sftp_repository_runs_no_ssh(self):
+        self.world.pass_entries["repo-url"] = "/srv/restic"
+        self.assertIn("disk unavailable", self.status())
+        self.assertNotIn("ssh", [c[0] for c in self.world.calls])
 
 
 if __name__ == "__main__":
