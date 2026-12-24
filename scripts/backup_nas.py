@@ -26,8 +26,8 @@ deletion on purpose, and `run --dry-run` to see what would happen without writin
 Requirements: Python 3.11+, restic 0.17+, pass (with an unlocked gpg-agent), and
 ssh-agent with each SFTP repository's key loaded.
 
-Config:  ~/.config/nas-backup/config.toml   (`example-config` prints one)
-State:   ~/.local/state/nas-backup/state.json (last prune/check, size alerts)
+Config:  ~/.config/backup-nas/config.toml   (`example-config` prints one)
+State:   ~/.local/state/backup-nas/state.json (last prune/check, size alerts)
 
 Any config string written as "pass:<entry>" is replaced at runtime with the first line
 of `pass show <entry>`, so the config holds no secrets and can live in a public repo.
@@ -37,19 +37,19 @@ SETUP
 -----
 1. Install restic 0.17+ (Debian 13: `apt install restic`).
 2. Put the secrets in pass, for example:
-       pass insert nas-backup/restic-password
-       pass insert nas-backup/hetzner/repository   # sftp:nas-backup-hetzner:restic
-       pass insert nas-backup/email/from
-       pass insert nas-backup/email/to
+       pass insert backup-nas/restic-password
+       pass insert backup-nas/hetzner/repository   # sftp:backup-nas-hetzner:restic
+       pass insert backup-nas/email/from
+       pass insert backup-nas/email/to
    Keep a copy of the restic password somewhere off this machine: without it the
    backups can never be decrypted.
 3. Set up the destination. For a Hetzner Storage Box (account, sub-account, snapshots,
    SSH key, ~/.ssh/config alias), follow docs/hetzner-storage-box.md in this repo:
    https://github.com/1npo/scripts/blob/main/docs/hetzner-storage-box.md
    Load each SFTP repository's key into ssh-agent after every boot:
-       ssh-add ~/.ssh/nas_backup_hetzner
+       ssh-add ~/.ssh/backup_nas_hetzner
 4. Mount the share read-only (fstab or systemd automount), then create the sentinel
-   from a machine with write access:  touch /path/to/share/.nas-backup-sentinel
+   from a machine with write access:  touch /path/to/share/.sentinel
 5. Write the config, then:
        backup_nas.py init
        backup_nas.py run --dry-run
@@ -97,26 +97,26 @@ MIN_PYTHON = (3, 11)
 MIN_RESTIC = (0, 17, 0)
 RESTIC_EXIT_NO_REPO = 10  # restic 0.17+: "repository does not exist"
 RESTIC_EXIT_INCOMPLETE = 3  # snapshot created, but some files couldn't be read
-SNAPSHOT_TAG = "nas-backup"
+SNAPSHOT_TAG = "backup-nas"
 PROGRESS_LOG_SECONDS = 600
 
 XDG_CONFIG_HOME = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
 XDG_STATE_HOME = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local" / "state"))
-DEFAULT_CONFIG_PATH = XDG_CONFIG_HOME / "nas-backup" / "config.toml"
-DEFAULT_STATE_DIR = XDG_STATE_HOME / "nas-backup"
+DEFAULT_CONFIG_PATH = XDG_CONFIG_HOME / "backup-nas" / "config.toml"
+DEFAULT_STATE_DIR = XDG_STATE_HOME / "backup-nas"
 
 EXAMPLE_CONFIG = """\
-# nas-backup config. Strings written as "pass:<entry>" are read from `pass` at runtime.
+# backup-nas config. Strings written as "pass:<entry>" are read from `pass` at runtime.
 
 [source]
 path = "/mnt/net/nas/media"
 # A file that must exist at the top of `path`. Its absence means the share isn't mounted.
-sentinel = ".nas-backup-sentinel"
+sentinel = ".sentinel"
 # Abort before backing up if the file count dropped by more than this since the last snapshot.
 max_file_drop_percent = 10
 
 [restic]
-password = "pass:nas-backup/restic-password"
+password = "pass:backup-nas/restic-password"
 # How long to wait for `pass` before giving up (a locked gpg-agent would hang forever).
 pass_timeout_seconds = 30
 
@@ -146,17 +146,17 @@ port = 1025
 starttls = true
 # Proton Bridge uses a self-signed certificate.
 verify_tls = false
-username = "pass:nas-backup/email/from"
+username = "pass:backup-nas/email/from"
 password = "pass:proton-bridge-smtp"
-from = "pass:nas-backup/email/from"
-to = "pass:nas-backup/email/to"
+from = "pass:backup-nas/email/from"
+to = "pass:backup-nas/email/to"
 
 # One block per destination. They're backed up in this order, one at a time.
 [[repos]]
 name = "hetzner"
-repository = "pass:nas-backup/hetzner/repository"
+repository = "pass:backup-nas/hetzner/repository"
 # Optional. Checked to be loaded in ssh-agent (via its .pub) before using the repo.
-ssh_key = "~/.ssh/nas_backup_hetzner"
+ssh_key = "~/.ssh/backup_nas_hetzner"
 """
 
 
@@ -295,7 +295,7 @@ def load_config(path: Path) -> Config:
         ]
         config = Config(
             source_path=Path(source["path"]),
-            sentinel=source.get("sentinel", ".nas-backup-sentinel"),
+            sentinel=source.get("sentinel", ".sentinel"),
             max_file_drop_percent=float(source.get("max_file_drop_percent", 10)),
             password=restic["password"],
             pass_timeout=float(restic.get("pass_timeout_seconds", 30)),
@@ -593,7 +593,7 @@ class Mailer:
         try:
             sender = self.secrets.resolve(s["from"])
             msg = EmailMessage()
-            msg["Subject"] = f"[nas-backup] {subject}"
+            msg["Subject"] = f"[backup-nas] {subject}"
             msg["From"] = sender
             msg["To"] = self.secrets.resolve(s["to"])
             msg.set_content(body)

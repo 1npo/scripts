@@ -40,7 +40,7 @@ class FakeWorld:
 
     def __init__(self):
         self.calls: list[list[str]] = []
-        self.pass_entries = {"nas-backup/restic-password": "hunter2", "repo-url": "sftp:alias:restic"}
+        self.pass_entries = {"backup-nas/restic-password": "hunter2", "repo-url": "sftp:alias:restic"}
         self.pass_timeout = False
         self.repo_exists = True
         self.latest: dict | None = {"id": "a" * 64, "time": "2026-12-01T03:00:00Z", "summary": {"total_files_processed": 10}}
@@ -116,9 +116,9 @@ class FakeMailer:
 def make_config(source: Path, **overrides) -> "nb.Config":
     values = dict(
         source_path=source,
-        sentinel=".nas-backup-sentinel",
+        sentinel=".sentinel",
         max_file_drop_percent=10.0,
-        password="pass:nas-backup/restic-password",
+        password="pass:backup-nas/restic-password",
         pass_timeout=30.0,
         keep_daily=7,
         keep_weekly=4,
@@ -147,7 +147,7 @@ class WorldTestCase(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.source = Path(self.tmp.name) / "media"
         self.source.mkdir()
-        (self.source / ".nas-backup-sentinel").touch()
+        (self.source / ".sentinel").touch()
         for i in range(9):
             (self.source / f"file{i}").touch()  # 10 files including the sentinel
         patcher = mock.patch.object(nb.os.path, "ismount", lambda p: Path(p) == self.source)
@@ -166,7 +166,7 @@ class WorldTestCase(unittest.TestCase):
 class SecretsTest(WorldTestCase):
     def test_resolves_first_line_of_pass_entry(self):
         secrets = nb.Secrets(30)
-        self.assertEqual(secrets.resolve("pass:nas-backup/restic-password"), "hunter2")
+        self.assertEqual(secrets.resolve("pass:backup-nas/restic-password"), "hunter2")
 
     def test_plain_values_pass_through(self):
         secrets = nb.Secrets(30)
@@ -203,7 +203,7 @@ class ConfigTest(unittest.TestCase):
         self.assertEqual([r.name for r in config.repos], ["hetzner"])
         self.assertEqual(config.alert_bytes, 5 * TB)
         self.assertEqual(config.step_bytes, 10 * GB)
-        self.assertEqual(config.repos[0].ssh_key, Path("~/.ssh/nas_backup_hetzner").expanduser())
+        self.assertEqual(config.repos[0].ssh_key, Path("~/.ssh/backup_nas_hetzner").expanduser())
 
     def test_missing_key_is_reported(self):
         with self.assertRaisesRegex(nb.BackupError, "'source'"):
@@ -253,14 +253,14 @@ class PreflightTest(WorldTestCase):
         self.assertIn("20.0% fewer", nb.check_file_drop(80, 100, 10))
 
     def test_missing_sentinel(self):
-        (self.source / ".nas-backup-sentinel").unlink()
+        (self.source / ".sentinel").unlink()
         with self.assertRaisesRegex(nb.AbortRun, "Sentinel"):
             nb.check_source(make_config(self.source))
 
     def test_not_a_mount_point(self):
         sub = self.source / "sub"
         sub.mkdir()
-        (sub / ".nas-backup-sentinel").touch()
+        (sub / ".sentinel").touch()
         with self.assertRaisesRegex(nb.AbortRun, "not a mount point"):
             nb.check_source(make_config(sub))
 
@@ -317,7 +317,7 @@ class RunTest(WorldTestCase):
         self.assertIn("backup", self.world.restic_subcommands())
 
     def test_unmounted_source_aborts_without_touching_repos(self):
-        (self.source / ".nas-backup-sentinel").unlink()
+        (self.source / ".sentinel").unlink()
         self.assertEqual(self.run_backup(), 1)
         self.assertEqual(self.world.restic_subcommands(), ["version"])
         self.assertEqual(self.mailer.subjects(), ["Backup aborted"])
