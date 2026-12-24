@@ -135,13 +135,13 @@ Run these on the machine that runs the backups (`globule`).
 1. Create a dedicated key with no passphrase. The backup job runs unattended, and the key only reaches encrypted data in one directory.
 
    ```sh
-   ssh-keygen -t ed25519 -f ~/.ssh/backup_nas_hetzner -N '' -C backup-nas@globule
+   ssh-keygen -t ed25519 -f ~/.ssh/id_hetzner_backup -N '' -C backup-nas@globule
    ```
 
 2. Install it on the sub-account. This asks for the sub-account's password once:
 
    ```sh
-   cat ~/.ssh/backup_nas_hetzner.pub \
+   cat ~/.ssh/id_hetzner_backup.pub \
      | ssh -p 23 uXXXXX-sub1@uXXXXX-sub1.your-storagebox.de install-ssh-key
    ```
 
@@ -154,14 +154,14 @@ Run these on the machine that runs the backups (`globule`).
        HostName uXXXXX-sub1.your-storagebox.de
        User uXXXXX-sub1
        Port 23
-       IdentityFile ~/.ssh/backup_nas_hetzner
+       IdentityFile ~/.ssh/id_hetzner_backup
        IdentitiesOnly yes
    ```
 
 4. Load the key into ssh-agent. Repeat this after every reboot of `globule`. `backup_nas.py` checks for the key and emails you this command if it's missing.
 
    ```sh
-   ssh-add ~/.ssh/backup_nas_hetzner
+   ssh-add ~/.ssh/id_hetzner_backup
    ```
 
 5. Test the login with a password prompt ruled out:
@@ -192,7 +192,7 @@ Run these on the machine that runs the backups (`globule`).
    backup_nas.py example-config > ~/.config/backup-nas/config.toml
    ```
 
-   Set `[source] path` to the NAS share, and keep the `hetzner` repo block that points at `pass:backup-nas/hetzner/repository` and `~/.ssh/backup_nas_hetzner`.
+   Set `[source] path` to the NAS share, and keep the `hetzner` repo block that points at `pass:backup-nas/hetzner/repository` and `~/.ssh/id_hetzner_backup`.
 
 3. Create the repository. This is safe to run again: it skips repositories that already exist.
 

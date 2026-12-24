@@ -47,7 +47,7 @@ SETUP
    SSH key, ~/.ssh/config alias), follow docs/hetzner-storage-box.md in this repo:
    https://github.com/1npo/scripts/blob/main/docs/hetzner-storage-box.md
    Load each SFTP repository's key into ssh-agent after every boot:
-       ssh-add ~/.ssh/backup_nas_hetzner
+       ssh-add ~/.ssh/id_hetzner_backup
 4. Mount the share read-only (fstab or systemd automount), then create the sentinel
    from a machine with write access:  touch /path/to/share/.sentinel
 5. Write the config, then:
@@ -156,7 +156,7 @@ to = "pass:backup-nas/email/to"
 name = "hetzner"
 repository = "pass:backup-nas/hetzner/repository"
 # Optional. Checked to be loaded in ssh-agent (via its .pub) before using the repo.
-ssh_key = "~/.ssh/backup_nas_hetzner"
+ssh_key = "~/.ssh/id_hetzner_backup"
 """
 
 
