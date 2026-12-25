@@ -19,7 +19,7 @@ Google, Dropbox and rclone details were checked against their documentation on 2
 - [2. Create the project and enable the APIs](#2-create-the-project-and-enable-the-apis)
 - [3. Configure the OAuth app](#3-configure-the-oauth-app)
 - [4. Create the OAuth client](#4-create-the-oauth-client)
-- [5. Create the encryption key](#5-create-the-encryption-key)
+- [5. Choose the encryption key](#5-choose-the-encryption-key)
 - [6. Set up the destinations](#6-set-up-the-destinations)
 - [7. Write the configs](#7-write-the-configs)
 - [8. Sign in and run the first backups](#8-sign-in-and-run-the-first-backups)
@@ -44,7 +44,7 @@ Run these on the machine that runs the backups (`globule`).
 1. Install the packages, plus [uv](https://docs.astral.sh/uv/) if it's missing:
 
    ```sh
-   sudo apt install age jq pass rclone
+   sudo apt install gnupg jq pass rclone
    ```
 
 2. Check that the scripts run. Each command prints a commented config:
@@ -105,60 +105,20 @@ Both scripts read this entry through their `credentials` setting. To use a plain
 
 If you lose the secret, add a new one on the client's page in the console, then replace the `pass` entry with the new JSON file. Google deletes OAuth clients that go unused for six months, and emails you 30 days before.
 
-## 5. Create the encryption key
+## 5. Choose the encryption key
 
-The archives are encrypted with an [age](https://age-encryption.org/) key pair. Both scripts use the same one.
+Your archives hold your mail and calendars, and they sit on the NAS, Google Drive and Dropbox. The scripts encrypt each one before uploading it, so that access to those places doesn't expose them. There's no unencrypted option.
 
-| Key | Looks like | Where to store it | What uses it |
-|---|---|---|---|
-| Public | `age1...` | `[encryption] recipients` in both configs on `globule`. It isn't secret. | `run`, to encrypt |
-| Private | `AGE-SECRET-KEY-1...` | The `pass` entry `age/backup.key`, with a copy in Bitwarden | `restore`, to decrypt |
+Use the GnuPG key you already have for `pass`. Get its fingerprint, for [step 7](#7-write-the-configs):
 
-`age/backup.key` follows the `gcp/<file>` pattern: a whole key file, grouped by what kind of key it is.
+```sh
+encamp secrets status    # the "GnuPG key" line
+```
 
-Do these steps on a machine other than `globule`, such as your desktop, with `age` installed (`sudo apt install age`).
+Without this key the archives can't be read, so keep its [offline backup](https://github.com/1npo/encamp/blob/main/docs/guides/secrets.md#more-hosts-a-new-machine-or-a-lost-key) current.
 
-1. Check whether you already have the entry:
-
-   ```sh
-   pass ls age
-   ```
-
-   If `backup.key` is listed, keep it and skip to step 3.
-
-2. Store the private key. Use **one** of these:
-
-   - **Create a new key** straight into `pass`, so that it's never written to disk as a plain file:
-
-     ```sh
-     [ -e ~/.password-store/age/backup.key.gpg ] || age-keygen | pass insert -m age/backup.key
-     ```
-
-   - **Import a key file you already have**, for example the one for a public key that's already in your config:
-
-     ```sh
-     [ -e ~/.password-store/age/backup.key.gpg ] || pass insert -m age/backup.key < <key file>
-     pass show age/backup.key | cmp - <key file> && shred -u <key file>
-     ```
-
-   > [!IMPORTANT]
-   > Keep the `[ -e ... ] ||` guard. With piped input, `pass insert` overwrites an existing entry without asking, and every archive made with the old key becomes unreadable.
-
-3. Print the public key, and copy it for [step 7](#7-write-the-configs):
-
-   ```sh
-   pass show age/backup.key | age-keygen -y
-   ```
-
-4. Copy the output of `pass show age/backup.key` into a Bitwarden secure note named `age/backup.key`. If you lose your GnuPG key, `pass` can't decrypt the entry, and this copy is the only way to read the archives.
-5. If your store is [shared with git](https://github.com/1npo/encamp/blob/main/docs/guides/pass-git.md), send the entry to your remote:
-
-   ```sh
-   pass git push
-   ```
-
-> [!NOTE]
-> If `globule` pulls the same `pass` store, it gets `age/backup.key` too, and anything running as you there can read it while the store is unlocked. Backups don't need it. To keep it off `globule` entirely, store it only in Bitwarden.
+> [!TIP]
+> `globule` can decrypt the archives with this key. To prevent that, use [age](https://age-encryption.org/) instead (`sudo apt install age`): run `age-keygen` on another machine, save its output in Bitwarden only, and put the `age1...` public key in `recipients` with `method = "age"`.
 
 ## 6. Set up the destinations
 
@@ -312,7 +272,8 @@ If a sign-in stops working, renew it with `rclone config reconnect gdrive:` (or 
 
    | Setting | Value |
    |---|---|
-   | `[encryption] recipients` | The `age1...` public key from [step 5](#5-create-the-encryption-key) |
+   | `[encryption] method` | `gpg` |
+   | `[encryption] recipients` | `["<key fingerprint>"]` from [step 5](#5-choose-the-encryption-key) |
    | `path` of the `nas` destination | `/mnt/net/apothiki/Backups/gmail` or `.../gcal` |
    | The `gdrive` destination | Keep it |
    | A `dropbox` destination | Add the block below |
@@ -460,22 +421,14 @@ A quiet night makes no new archive: both scripts upload only when something chan
 
 ### Restore
 
-Restore on a machine other than `globule`, such as your desktop. It needs:
-
-- `age`, uv and this repository
-- your `pass` store, with `age/backup.key`
-- an archive copied from the NAS, Google Drive or Dropbox (a browser download works)
-
-It needs no Google sign-in or config. Pipe the private key from `pass` into `restore`; `--identity -` reads it from standard input, so no key file is written:
+Try this once after the first backup, to prove that it works. On a machine with your GnuPG key, this repository and an archive downloaded from any destination:
 
 ```sh
-pass show age/backup.key | backup_gmail.py restore gmail-<date>-<time>.tar.gz.age ./gmail --identity -
-pass show age/backup.key | backup_gcal.py restore gcal-<date>-<time>.tar.gz.age ./gcal --identity -
+backup_gmail.py restore gmail-<date>-<time>.tar.gz.gpg ./gmail
+backup_gcal.py restore gcal-<date>-<time>.tar.gz.gpg ./gcal
 ```
 
-Without `pass`, save the Bitwarden copy to a file, pass its path to `--identity`, and delete the file afterwards.
-
-Do this once after the first backup: it's the only check that your stored private key matches the public key in your configs. The restored files aren't encrypted, so delete them when you're done.
+With age, save the private key from Bitwarden to a file, add `--identity <file>`, and delete the file afterwards. The restored files aren't encrypted.
 
 ## Troubleshooting
 
