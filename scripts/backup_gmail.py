@@ -70,8 +70,9 @@ SETUP
    Advanced > "Go to ...". `auth` saves the token to the `refresh_token` entry in pass,
    replacing any old one. On a machine without a browser, run `auth --port 8765`, connect
    with `ssh -L 8765:127.0.0.1:8765 <machine>`, and open the printed URL locally.
-   A big mailbox can take a while to copy the first time. If Google limits the
-   requests, the script waits and retries. If a run still fails, it saves its progress
+   A big mailbox takes a while to copy the first time: the script stays within
+   Google's quota, about 90 messages a minute (40,000 take over 7 hours). If Google
+   still limits the requests, it waits and retries. If a run fails, it saves its progress
    and exits 1; rerun it (or let the timer) to resume. No archive is made until
    every folder is complete.
 4. Schedule `backup_gmail.py run` daily with a systemd user timer. For gpg
@@ -145,6 +146,14 @@ API_URL = "https://gmail.googleapis.com/gmail/v1/users/me"
 SCOPE = "https://www.googleapis.com/auth/gmail.readonly"
 HTTP_TIMEOUT_SECONDS = 60
 HTTP_ATTEMPTS = 6
+# Gmail allows 6,000 quota units per user per minute. Stay a little under it.
+QUOTA_UNITS_PER_MINUTE = 5400
+MESSAGE_UNITS = 60  # messages.get with format=raw
+LIST_UNITS = 5
+LABELS_UNITS = 1
+RATE_LIMIT_ATTEMPTS = 8
+RATE_LIMIT_FIRST_WAIT_SECONDS = 15
+RATE_LIMIT_MAX_WAIT_SECONDS = 64
 AUTH_TIMEOUT_SECONDS = 600
 RATE_LIMIT_REASONS = {"rateLimitExceeded", "userRateLimitExceeded"}
 LIST_PAGE_SIZE = 500  # message ids per list request (the API maximum)
@@ -467,16 +476,17 @@ def read_client(credentials: str, secrets: Secrets) -> tuple[str, str]:
         ) from None
 
 
-def get_access_token(config: Config, secrets: Secrets) -> str:
+def token_source(config: Config, secrets: Secrets) -> t.Callable[[], str]:
+    """A function that gets a new access token. Secrets are read now, once, so a long
+    run doesn't need pass (and an unlocked gpg-agent) again."""
     client_id, client_secret = read_client(config.credentials, secrets)
-    return post_token(
-        {
-            "client_id": client_id,
-            "client_secret": client_secret,
-            "refresh_token": secrets.resolve(config.refresh_token),
-            "grant_type": "refresh_token",
-        }
-    )["access_token"]
+    params = {
+        "client_id": client_id,
+        "client_secret": client_secret,
+        "refresh_token": secrets.resolve(config.refresh_token),
+        "grant_type": "refresh_token",
+    }
+    return lambda: post_token(params)["access_token"]
 
 
 def make_auth_url(client_id: str, redirect_uri: str, verifier: str, state: str) -> str:
@@ -589,33 +599,67 @@ class NotFoundError(BackupError):
 
 
 class GmailApi:
-    def __init__(self, access_token: str):
+    def __init__(self, access_token: str, refresh: t.Callable[[], str] | None = None):
         self._token = access_token
+        self._refresh = refresh  # returns a new access token; they last an hour
+        self._next_request = 0.0  # time.monotonic() before which no request is sent
 
-    def get(self, path: str, **params: str) -> dict[str, t.Any]:
-        """GET one page, retrying rate limits, server errors and network failures."""
+    def get(self, path: str, units: int, **params: str) -> dict[str, t.Any]:
+        """GET one page at a pace within the quota, retrying rate limits, server errors
+        and network failures. `units` is what the request costs in quota units."""
         url = f"{API_URL}/{path}?{urllib.parse.urlencode(params)}"
-        request = urllib.request.Request(url, headers={"Authorization": f"Bearer {self._token}"})
-        for attempt in range(1, HTTP_ATTEMPTS + 1):
+        failures = rate_limits = 0
+        refreshed = False
+        while True:
+            self._pace(units)
             logger.debug("GET %s", url)
+            request = urllib.request.Request(url, headers={"Authorization": f"Bearer {self._token}"})
             try:
                 with urllib.request.urlopen(request, timeout=HTTP_TIMEOUT_SECONDS) as response:
                     return json.load(response)
             except urllib.error.HTTPError as e:
                 message, reasons = self._error_details(e)
-                retry = e.code == 429 or e.code >= 500 or bool(reasons & RATE_LIMIT_REASONS)
-                if not retry:
+                problem = f"HTTP {e.code}: {message}"
+                if e.code == 401 and self._refresh and not refreshed:
+                    logger.debug("Access token expired; getting a new one")
+                    self._token = self._refresh()
+                    refreshed = True
+                    continue
+                if e.code == 429 or reasons & RATE_LIMIT_REASONS:
+                    rate_limits += 1
+                    if rate_limits >= RATE_LIMIT_ATTEMPTS:
+                        break
+                    wait = min(
+                        RATE_LIMIT_FIRST_WAIT_SECONDS * 2 ** (rate_limits - 1),
+                        RATE_LIMIT_MAX_WAIT_SECONDS,
+                    )
+                    retry_after = e.headers.get("Retry-After", "")
+                    if retry_after.isdigit():
+                        wait = max(wait, int(retry_after))
+                    logger.warning("Gmail rate limit reached; waiting %d seconds", wait)
+                    time.sleep(wait)
+                    continue
+                if e.code < 500:
                     kind = NotFoundError if e.code == 404 else BackupError
                     raise kind(f"Gmail API error {e.code}: {message}") from None
-                problem = f"HTTP {e.code}: {message}"
             except (OSError, http.client.HTTPException, ValueError) as e:
                 problem = str(e)
-            if attempt < HTTP_ATTEMPTS:
-                logger.warning("%s; retrying", problem)
-                time.sleep(2 ** (attempt - 1))
+            failures += 1
+            if failures >= HTTP_ATTEMPTS:
+                break
+            logger.warning("%s; retrying", problem)
+            time.sleep(2 ** (failures - 1))
         raise BackupError(
-            f"Gmail API failed {HTTP_ATTEMPTS} times: {problem}. Progress is saved; rerun to resume."
+            f"Gmail API failed {failures + rate_limits} times: {problem}. "
+            "Progress is saved; rerun to resume."
         )
+
+    def _pace(self, units: int) -> None:
+        """Wait for this request's turn, spreading quota use evenly over each minute."""
+        now = time.monotonic()
+        if self._next_request > now:
+            time.sleep(self._next_request - now)
+        self._next_request = max(now, self._next_request) + units * 60 / QUOTA_UNITS_PER_MINUTE
 
     @staticmethod
     def _error_details(e: urllib.error.HTTPError) -> tuple[str, set[str]]:
@@ -628,7 +672,7 @@ class GmailApi:
             return str(e.reason), set()
 
     def list_labels(self) -> list[dict]:
-        return self.get("labels").get("labels", [])
+        return self.get("labels", LABELS_UNITS).get("labels", [])
 
     def list_ids(self, folder: Folder) -> list[str]:
         """Every message id in the folder, oldest first."""
@@ -638,7 +682,7 @@ class GmailApi:
             params["includeSpamTrash"] = "true" if folder.id in SPAM_TRASH_LABELS else "false"
         ids: list[str] = []
         while True:
-            page = self.get("messages", **params)
+            page = self.get("messages", LIST_UNITS, **params)
             ids += [m["id"] for m in page.get("messages", [])]
             if not page.get("nextPageToken"):
                 return sorted(ids, key=lambda i: int(i, 16))
@@ -647,7 +691,9 @@ class GmailApi:
     def get_raw(self, message_id: str) -> tuple[bytes, time.struct_time] | None:
         """The message as sent, and when Gmail received it. None if it has been deleted."""
         try:
-            msg = self.get(f"messages/{message_id}", format="raw", fields="raw,internalDate")
+            msg = self.get(
+                f"messages/{message_id}", MESSAGE_UNITS, format="raw", fields="raw,internalDate"
+            )
         except NotFoundError:
             return None
         raw = base64.urlsafe_b64decode(msg["raw"] + "=" * (-len(msg["raw"]) % 4))
@@ -740,7 +786,8 @@ def _checkpoint(out: t.BinaryIO, state: State) -> None:
 
 
 def connect(config: Config, secrets: Secrets) -> GmailApi:
-    return GmailApi(get_access_token(config, secrets))
+    new_token = token_source(config, secrets)
+    return GmailApi(new_token(), new_token)
 
 
 def list_folders(api: t.Any, config: Config) -> list[Folder]:
@@ -1090,6 +1137,9 @@ def main(argv: list[str] | None = None) -> int:
     except BackupError as e:
         logger.error("%s", e)
         return 1
+    except KeyboardInterrupt:
+        logger.warning("Interrupted. Downloaded mail is saved; rerun to resume.")
+        return 130
 
 
 if __name__ == "__main__":
