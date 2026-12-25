@@ -5,15 +5,13 @@
 # ///
 """Tests for scripts/backup_pass.py. Run from the repo root: uv run tests/python/test_backup_pass.py
 
-pass and bw are never called, and the filesystem is only a temporary folder.
+bw is never called, and the filesystem is only a temporary folder.
 """
 
-import base64
 import importlib.util
-import json
 import logging
-import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 from pathlib import Path
@@ -34,131 +32,113 @@ def tearDownModule():
     logging.disable(logging.NOTSET)
 
 
-def item_for(note, **changes):
-    item = {"id": note.name, "name": note.name, "notes": note.text, "fields": note.fields()}
-    return {**item, **changes}
+def make_store(folder, name=".password-store"):
+    store = Path(folder) / name
+    (store / "dir").mkdir(parents=True)
+    (store / ".git").mkdir()
+    (store / ".gpg-id").write_text("ABC\n")
+    (store / "dir" / "a.gpg").write_bytes(b"cipher")
+    (store / ".git" / "HEAD").write_text("ref\n")
+    return store
 
 
-class TestListEntries(unittest.TestCase):
-    def test_only_gpg_files_outside_hidden_folders_are_entries(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            store = Path(tmp)
-            for name in ["a.gpg", "dir/b.json.gpg", ".git/c.gpg", ".gpg-id", "notes.txt"]:
-                (store / name).parent.mkdir(exist_ok=True)
-                (store / name).touch()
-
-            self.assertEqual(bp.list_entries(store), ["a", "dir/b.json"])
-
-
-class TestMakeNotes(unittest.TestCase):
-    def test_long_entry_is_split_without_cutting_characters(self):
-        text = "é" * bp.NOTE_BYTES
-
-        notes = bp.make_notes("long", text.encode())
-
-        self.assertEqual("".join(note.text for note in notes), text)
-        self.assertTrue(all(len(note.text.encode()) <= bp.NOTE_BYTES for note in notes))
-        self.assertEqual(notes[0].name, "long (part 1 of 2)")
-
-    def test_binary_entry_is_saved_as_base64(self):
-        [note] = bp.make_notes("bin", b"\xff\x00")
-
-        self.assertEqual(note.encoding, "base64")
-        self.assertEqual(base64.b64decode(note.text), b"\xff\x00")
-
-
-class TestMakePlan(unittest.TestCase):
+class StoreTest(unittest.TestCase):
     def setUp(self):
-        [self.note] = bp.make_notes("a", b"secret\n")
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+        self.store = make_store(self.tmp)
 
-    def plan(self, items, entries=("a",), prune=False):
-        return bp.make_plan([self.note], items, list(entries), prune)
+    def item_with(self, *filenames):
+        attachments = [{"id": name, "fileName": name} for name in filenames]
+        return {"id": "item", "attachments": attachments}
 
-    def test_new_entry_is_created(self):
-        self.assertEqual(self.plan([]).create, [self.note])
+    def vault(self, item):
+        vault = mock.Mock()
+        vault.find_item.return_value = item
+        return vault
 
-    def test_matching_note_is_unchanged_even_if_trimmed(self):
-        plan = self.plan([item_for(self.note, notes="secret")])
 
-        self.assertEqual((plan.unchanged, plan.create, plan.update), (1, [], []))
+class TestStore(StoreTest):
+    def test_folder_without_gpg_id_is_rejected(self):
+        with self.assertRaises(bp.BackupError):
+            bp.check_store(self.tmp)
 
-    def test_changed_entry_updates_its_note(self):
-        [old] = bp.make_notes("a", b"old\n")
-        item = item_for(old)
+    def test_hash_follows_store_files_but_not_git(self):
+        before = bp.store_hash(self.store)
 
-        self.assertEqual(self.plan([item]).update, [(item, self.note)])
+        (self.store / ".git" / "HEAD").write_text("other\n")
+        self.assertEqual(bp.store_hash(self.store), before)
 
-    def test_note_edited_in_bitwarden_is_updated(self):
-        item = item_for(self.note, notes="edited")
+        (self.store / "dir" / "a.gpg").rename(self.store / "dir" / "b.gpg")
+        self.assertNotEqual(bp.store_hash(self.store), before)
 
-        self.assertEqual(self.plan([item]).update, [(item, self.note)])
+    def test_archive_holds_the_whole_store(self):
+        target = self.tmp / "out.tar.gz"
 
-    def test_other_items_are_never_touched(self):
-        mine = {"id": "1", "name": "a", "notes": "x", "fields": None}
+        bp.write_archive(self.store, target)
 
-        plan = self.plan([mine], prune=True)
+        with tarfile.open(target) as archive:
+            names = set(archive.getnames())
+        self.assertLessEqual({".gpg-id", ".git/HEAD", "dir/a.gpg"}, names)
 
-        self.assertEqual((plan.update, plan.trash), ([], []))
+    def test_stores_with_the_same_name_are_rejected(self):
+        with self.assertRaises(bp.BackupError):
+            bp.named_stores([Path("/x/.password-store"), Path("/y/.password-store")], None)
 
-    def test_removed_entry_is_trashed_only_with_prune(self):
-        [gone] = bp.make_notes("gone", b"x")
-        item = item_for(gone)
 
-        self.assertEqual(self.plan([item]).orphans, [item])
-        self.assertEqual(self.plan([item]).trash, [])
-        self.assertEqual(self.plan([item], prune=True).trash, [item])
+class TestBackupStore(StoreTest):
+    def filename(self, day, digest="0" * 16):
+        return f"personal-202601{day:02}-000000-{digest}.tar.gz"
 
-    def test_unreadable_entry_is_not_pruned(self):
-        [locked] = bp.make_notes("locked", b"x")
+    def run_backup(self, vault, keep=2, dry_run=False):
+        bp.backup_store(vault, "personal", self.store, keep, dry_run)
 
-        plan = self.plan([item_for(locked)], entries=("a", "locked"), prune=True)
+    def test_unchanged_store_is_not_uploaded(self):
+        vault = self.vault(self.item_with(self.filename(1, bp.store_hash(self.store))))
 
-        self.assertEqual(plan.trash, [])
+        self.run_backup(vault)
 
-    def test_leftover_part_and_duplicate_are_trashed(self):
-        leftover = bp.Note("a", 2, 2, "tail", "old", "utf-8")
-        items = [item_for(self.note), item_for(self.note, id="dup"), item_for(leftover)]
+        vault.attach.assert_not_called()
 
-        plan = self.plan(items)
+    def test_old_archives_are_deleted_and_other_files_kept(self):
+        item = self.item_with(self.filename(2), "mine.txt", self.filename(1))
+        vault = self.vault(item)
 
-        self.assertEqual([item["id"] for item in plan.trash], [leftover.name, "dup"])
+        self.run_backup(vault)
+
+        vault.attach.assert_called_once()
+        vault.delete_attachment.assert_called_once_with(item, item["attachments"][2])
+
+    def test_failed_upload_removes_only_a_new_item(self):
+        for existing in [None, self.item_with()]:
+            vault = self.vault(existing)
+            vault.attach.side_effect = bp.BackupError("Premium status is required")
+
+            with self.assertRaises(bp.BackupError):
+                self.run_backup(vault)
+
+            self.assertEqual(vault.delete_item.call_count, int(existing is None))
+            vault.delete_attachment.assert_not_called()
+
+    def test_dry_run_writes_nothing(self):
+        vault = self.vault(None)
+
+        self.run_backup(vault, dry_run=True)
+
+        self.assertEqual([call[0] for call in vault.method_calls], ["find_item"])
 
 
 class TestBitwarden(unittest.TestCase):
-    def test_secret_is_sent_on_stdin_not_as_an_argument(self):
-        [note] = bp.make_notes("a", b"hunter2")
-        done = subprocess.CompletedProcess([], 0, "{}", "")
-
-        with mock.patch.object(bp.subprocess, "run", return_value=done) as run:
-            bp.Bitwarden().create(note, "folder")
-
-        command, sent = run.call_args.args[0], run.call_args.kwargs["input"]
-        self.assertEqual(command, ["bw", "create", "item", "--nointeraction"])
-        self.assertEqual(json.loads(base64.b64decode(sent))["notes"], "hunter2")
-
     def test_logged_out_raises_backup_error(self):
         vault = bp.Bitwarden()
         status = '{"status": "unauthenticated"}'
 
-        with mock.patch.object(vault, "run", return_value=status), self.assertRaises(bp.BackupError):
-            vault.unlock()
-
-
-class TestBackup(unittest.TestCase):
-    def test_dry_run_writes_nothing_and_locks(self):
-        vault = mock.Mock()
-        vault.items.return_value = []
-
         with (
-            mock.patch.object(bp, "list_entries", return_value=["a"]),
-            mock.patch.object(bp, "read_entry", return_value=b"x"),
+            mock.patch.object(vault, "run", return_value=status),
+            self.assertRaises(bp.BackupError),
         ):
-            code = bp.backup(vault, "pass", prune=True, dry_run=True)
-
-        self.assertEqual(code, 0)
-        vault.create.assert_not_called()
-        vault.folder_id.assert_not_called()
-        vault.lock.assert_called_once()
+            vault.unlock()
 
 
 if __name__ == "__main__":
