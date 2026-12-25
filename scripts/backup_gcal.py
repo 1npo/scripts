@@ -50,16 +50,17 @@ State:   ~/.local/state/backup-gcal/        (state.json, archives)
 
 SETUP
 -----
-1. Google has no app passwords for calendars, so you need your own OAuth client. At
-   https://console.cloud.google.com, signed in to any Google account:
-     a. Create a project, then enable the "Google Calendar API" in the API Library.
-     b. Configure the OAuth consent screen (Google Auth Platform) with the audience
-        "External", then publish the app so its status is "In production". Don't leave it
-        in "Testing": Google expires those sign-ins after 7 days. You don't need to submit
-        it for verification for your own use. (On Google Workspace, choose "Internal".)
-     c. Create an OAuth client of type "Desktop app", download its JSON file, and keep
-        it in pass (or point `credentials` at the file itself):
-            pass insert -m gcp/backup-scripts.json < client_secret_<id>.json
+1. Google has no app passwords for calendars, so you need your own OAuth client.
+   gcloud can't create it, so this once, open
+   https://console.cloud.google.com/auth/overview/personal, create a "Desktop app"
+   client in a new project, download its JSON file, and keep it in pass (or point
+   `credentials` at the file itself):
+       pass insert -m gcp/backup-scripts.json < client_secret_<id>.json
+   Then enable the API with gcloud:
+       project=$(pass show gcp/backup-scripts.json | jq -r .installed.project_id)
+       gcloud services enable calendar-json.googleapis.com --project="$project"
+   One project and client serve both backup_gmail.py and backup_gcal.py.
+   Full guide: docs/google-backups.md in 1npo/scripts.
 2. Create an encryption key and keep the private half OFF this machine:
        age-keygen -o gcal-backup.key      # prints the public key (age1...)
    Put the public key in `[encryption] recipients`. Anyone with the private key
@@ -71,7 +72,7 @@ SETUP
        backup_gcal.py calendars
        backup_gcal.py run --dry-run      # counts events, writes nothing
        backup_gcal.py run
-   Google warns that it hasn't verified the app. It's your own app, so choose
+   If Google warns that it hasn't verified the app, it's your own app, so choose
    Advanced > "Go to ...". `auth` saves the token to the `refresh_token` entry in pass,
    replacing any old one. On a machine without a browser, run `auth --port 8765`, connect
    with `ssh -L 8765:127.0.0.1:8765 <machine>`, and open the printed URL locally.
