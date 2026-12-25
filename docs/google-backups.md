@@ -33,7 +33,7 @@ The APIs cost nothing on Google's default Standard Tier, and you don't need to l
 
 | API | Limit per user | What it means here |
 |---|---|---|
-| Gmail | 6,000 quota units per minute. Downloading one message costs 60. | About 100 messages a minute, so 10,000 messages take well over an hour and a half on the first run. |
+| Gmail | 6,000 quota units per minute. Downloading one message costs 60. | The script downloads about 90 messages a minute, so the first run takes about 2 hours per 10,000 messages. |
 | Calendar | 600 requests per minute | Not a concern: one request returns up to 2,500 events. |
 
 ## 1. Install the tools
@@ -318,11 +318,7 @@ A Gmail config with `user`, `password` and `host` is from the older app password
    backup_gmail.py run
    ```
 
-   A large mailbox can hit Google's rate limit and exit with an error. Progress is saved, so run it again. To repeat until it finishes (stop with Ctrl+C if the error isn't about rate limits):
-
-   ```sh
-   until backup_gmail.py run; do sleep 60; done
-   ```
+   The first Gmail run of a large mailbox takes hours ([Costs and limits](#costs-and-limits)). You can stop it with Ctrl+C: progress is saved, and the next run resumes.
 
 > [!IMPORTANT]
 > The downloaded mail in `~/.local/state/backup-gmail/` is **not** encrypted. Keep it on an encrypted disk.
@@ -433,7 +429,7 @@ With age, save the private key from Bitwarden to a file, add `--identity <file>`
 | `Google sign-in failed: invalid_grant` | The sign-in expired or was revoked. Run `auth` again. Changing your Google password revokes the Gmail sign-in. If it happens weekly, the project is an External app in **Testing**, not a Personal one ([step 2](#2-create-the-project-and-oauth-client)). |
 | `client_user_mismatch` in the browser | Sign in with the account that created the project. |
 | `Gmail API error 403` saying the API is disabled or not used in the project | Enable the API ([step 3](#3-rename-the-project-and-enable-the-apis)), wait a few minutes, and retry. |
-| `Gmail API failed 6 times` | Usually the rate limit. Run it again; progress is saved. |
+| `Gmail API failed <n> times` | Network trouble, a Google outage or a lasting rate limit. Run it again; progress is saved. |
 | `pass show <entry>` `timed out` or `failed` in the journal | `gpg-agent` is locked. See [step 8](#8-schedule-the-backups). |
 | `doesn't exist. Is the share mounted?` | Mount the NAS share, or create the destination directory. |
 | `rclone copyto` `failed` | Run `rclone lsd <remote>:` in your shell. If that fails, run `rclone config reconnect <remote>:`. If it works, the service is missing `RCLONE_PASSWORD_COMMAND`. |

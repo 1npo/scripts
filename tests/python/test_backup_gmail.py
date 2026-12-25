@@ -434,6 +434,58 @@ class TestGmailApi(GoogleTestCase):
         self.assertEqual(len(labels), len(LABELS))
         self.assertEqual(len(self.google.requests), 3)
 
+    def fake_clock(self):
+        """Make sleeping advance time.monotonic, and return the list of sleeps."""
+        now, sleeps = [1000.0], []
+
+        def sleep(seconds):
+            sleeps.append(seconds)
+            now[0] += seconds
+
+        self.patch(bg.time, "monotonic", lambda: now[0])
+        self.patch(bg.time, "sleep", sleep)
+        return sleeps
+
+    def test_paces_requests_by_their_quota_cost(self):
+        sleeps = self.fake_clock()
+        self.google.messages["64"] = b"x"
+        api = bg.GmailApi("access")
+
+        for _ in range(3):
+            api.get_raw("64")
+
+        per_message = bg.MESSAGE_UNITS * 60 / bg.QUOTA_UNITS_PER_MINUTE
+        self.assertEqual(len(sleeps), 2)
+        for seconds in sleeps:
+            self.assertAlmostEqual(seconds, per_message)
+
+    def test_rate_limit_backs_off_for_longer_each_time(self):
+        sleeps = self.fake_clock()
+        limit = {"error": {"message": "quota", "errors": [{"reason": "rateLimitExceeded"}]}}
+        self.google.errors = [(403, limit)] * 4
+
+        bg.GmailApi("access").list_labels()
+
+        self.assertEqual(sleeps, [15, 30, 60, 64])
+
+    def test_gives_up_on_a_lasting_rate_limit(self):
+        self.google.errors = [(429, {"error": {"message": "quota"}})] * bg.RATE_LIMIT_ATTEMPTS
+
+        with self.assertRaisesRegex(bg.BackupError, "failed 8 times"):
+            bg.GmailApi("access").list_labels()
+
+    def test_expired_token_is_replaced(self):
+        api = bg.GmailApi("expired", lambda: "access")
+
+        self.assertEqual(len(api.list_labels()), len(LABELS))
+        self.assertEqual(len(self.google.requests), 2)
+
+    def test_token_rejected_after_refresh_fails(self):
+        with self.assertRaisesRegex(bg.BackupError, "bad token"):
+            bg.GmailApi("expired", lambda: "also expired").list_labels()
+
+        self.assertEqual(len(self.google.requests), 2)
+
     def test_gives_up_after_repeated_server_errors(self):
         self.google.errors = [(503, {"error": {"message": "down"}})] * bg.HTTP_ATTEMPTS
 
