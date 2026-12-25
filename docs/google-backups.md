@@ -1,6 +1,6 @@
 # Google backups
 
-This guide takes you from no Google Cloud project to [`backup_gmail.py`](../scripts/backup_gmail.py) and [`backup_gcal.py`](../scripts/backup_gcal.py) running every night. It also covers [`backup_youtube.py`](../scripts/backup_youtube.py), which signs in with browser cookies and needs none of steps 1 to 9: go straight to [YouTube playlists](#youtube-playlists). For Gmail and Calendar, at the end you have:
+This guide takes you from no Google Cloud project to [`backup_gmail.py`](../scripts/backup_gmail.py) and [`backup_gcal.py`](../scripts/backup_gcal.py) running every night. It also covers [`backup_youtube.py`](../scripts/backup_youtube.py), which needs only steps 1 to 3 and then [YouTube playlists](#youtube-playlists). For Gmail and Calendar, at the end you have:
 
 - a Google Cloud project with the APIs enabled and an OAuth app in **Personal** mode
 - a read-only sign-in for each script, with every secret in `pass`
@@ -58,7 +58,7 @@ Run these on the machine that runs the backups (`globule`).
 
 ## 2. Create the project and OAuth client
 
-One project and one OAuth client serve both scripts and rclone. Each script still gets its own sign-in, limited to its own read-only scope.
+One project and one OAuth client serve all the scripts and rclone. Each script still gets its own sign-in, limited to its own read-only scope.
 
 This is the one Google step done in the console: [gcloud](https://cloud.google.com/sdk/gcloud) has no command that sets up **Personal** mode (Google's setup for an app that only you use) or creates a Desktop app client. Personal mode needs no domain, home page, privacy policy, publishing or verification, and its sign-ins don't expire after 7 days.
 
@@ -77,7 +77,7 @@ pass insert -m gcp/backup-scripts.json < ~/Downloads/client_secret_<id>.json
 pass show gcp/backup-scripts.json | cmp - ~/Downloads/client_secret_<id>.json && shred -u ~/Downloads/client_secret_<id>.json
 ```
 
-Both scripts read this entry through their `credentials` setting. To use a plain file instead, set `credentials` to its path. Google deletes OAuth clients that go unused for six months, and emails you 30 days before.
+The Gmail and Calendar scripts read this entry through their `credentials` setting, and `backup_youtube.py` reads it by default. To use a plain file instead, set `credentials`, or pass `--credentials`, with its path. Google deletes OAuth clients that go unused for six months, and emails you 30 days before.
 
 ## 3. Rename the project and enable the APIs
 
@@ -102,7 +102,7 @@ Both scripts read this entry through their `credentials` setting. To use a plain
 3. Enable the APIs:
 
    ```sh
-   gcloud services enable gmail.googleapis.com calendar-json.googleapis.com drive.googleapis.com --project="$project"
+   gcloud services enable gmail.googleapis.com calendar-json.googleapis.com drive.googleapis.com youtube.googleapis.com --project="$project"
    ```
 
 `drive.googleapis.com` is only for the Google Drive destination ([step 4](#google-drive)).
@@ -425,43 +425,37 @@ With age, save the private key from Bitwarden to a file, add `--identity <file>`
 
 ## YouTube playlists
 
-`backup_youtube.py` downloads the videos in your playlists, one folder for each playlist. It doesn't use the Google Cloud project or `pass`. It also doesn't encrypt, upload or delete anything: the videos are only where you save them.
+`backup_youtube.py` downloads the public and unlisted videos in your playlists, one folder for each playlist. It doesn't encrypt, upload or delete anything: the videos are only where you save them.
 
-> [!IMPORTANT]
-> yt-dlp's maintainers [warn](https://github.com/yt-dlp/yt-dlp/wiki/Extractors#exporting-youtube-cookies) that using your account with it risks a temporary or permanent ban, so be careful how much you download. This is the same Google account that holds your mail. The script adds no delay between downloads, and it ignores your yt-dlp config.
+It uses two tools, and only the first knows who you are:
 
-### Install what it needs
+| Tool | Does | Signed in |
+|---|---|---|
+| [YouTube Data API](https://developers.google.com/youtube/v3) | Lists your playlists and the links of their videos | Yes, read-only |
+| [yt-dlp](https://github.com/yt-dlp/yt-dlp) | Downloads those videos | No |
 
-On `globule`:
+So private and deleted videos are reported and skipped, and Watch later, which the API doesn't offer, isn't backed up. Videos that need a sign-in to watch, such as age-restricted ones, fail.
 
-```sh
-sudo apt install ffmpeg
-curl -fsSL https://deno.land/install.sh | sh
-```
+### Set it up
 
-YouTube downloads need a JavaScript runtime: [Deno](https://docs.deno.com/runtime/getting_started/installation/) 2.3 or newer, or Node 22 or newer. Debian 13's `nodejs` package is too old, and the script doesn't check versions. Open a new shell so that `deno` is on your `PATH`.
+First do steps [1](#1-install-the-tools), [2](#2-create-the-project-and-oauth-client) and [3](#3-rename-the-project-and-enable-the-apis). Then, on `globule`:
 
-### Export your cookies
-
-Do this on a machine with a browser. The script needs a cookie file in Netscape format.
-
-1. Install an extension that exports it: [cookies.txt](https://addons.mozilla.org/firefox/addon/cookies-txt/) for Firefox, or [Get cookies.txt LOCALLY](https://chromewebstore.google.com/detail/get-cookiestxt-locally/cclelndahbckbenkjhflpdbgdldlbecc) for Chrome. Allow it in private windows. Don't use "Get cookies.txt" without "LOCALLY", which was reported as malware.
-2. Open a private window and sign in to YouTube.
-3. In the same tab, go to <https://www.youtube.com/robots.txt>. Keep it the only private tab.
-4. Export the `youtube.com` cookies, then close the private window. YouTube replaces the cookies of open sessions, so don't open that session again.
-5. Move the file to `globule`, readable only by you:
+1. Install ffmpeg and [Deno](https://docs.deno.com/runtime/getting_started/installation/):
 
    ```sh
-   ssh globule 'mkdir -p -m 700 ~/.config/backup-youtube'
-   scp ~/Downloads/<exported file> globule:.config/backup-youtube/cookies.txt
-   ssh globule 'chmod 600 ~/.config/backup-youtube/cookies.txt'
-   shred -u ~/Downloads/<exported file>
+   sudo apt install ffmpeg
+   curl -fsSL https://deno.land/install.sh | sh
    ```
 
-> [!IMPORTANT]
-> The file is a full sign-in to your Google account. Don't commit it to encamp or anywhere else. yt-dlp rewrites it on each run.
+   YouTube downloads need a JavaScript runtime: Deno 2.3 or newer, or Node 22 or newer. Debian 13's `nodejs` package is too old, and the script doesn't check versions. Open a new shell so that `deno` is on your `PATH`.
 
-If `globule` has a browser that's signed in to YouTube, you can skip the file and add `--cookies-from-browser firefox` (or `chrome`) to each command.
+2. Sign in once, with the account that created the project. The refresh token is saved to `pass` (`backup-youtube/refresh-token`).
+
+   ```sh
+   backup_youtube.py --auth
+   ```
+
+   Without a browser, run `backup_youtube.py --auth --port 8765`, connect from your desktop with `ssh -L 8765:127.0.0.1:8765 <machine>`, and open the printed URL there.
 
 ### Download
 
@@ -473,7 +467,9 @@ backup_youtube.py --list
 backup_youtube.py --state-dir /mnt/net/apothiki/Backups/youtube -p "<playlist name>"
 ```
 
-Run it with no `-p` to choose from a numbered list, or with `--all` for every playlist, including **Liked videos** and **Watch later**. Later runs skip what's already there. Videos you remove from YouTube or from a playlist stay on disk.
+Run it with no `-p` to choose from a numbered list, or with `--all` for every playlist, including **Liked videos**. Later runs skip what's already there. Videos you remove from YouTube or from a playlist stay on disk.
+
+The script pauses between requests, because YouTube limits signed-out downloads (yt-dlp [estimates](https://github.com/yt-dlp/yt-dlp/wiki/Extractors#youtube) about 300 videos an hour). If videos fail with `This content isn't available, try again later`, wait and run it again.
 
 Without `--state-dir`, videos go to `~/.local/state/backup-youtube/`. Unlike the other scripts, this one creates a missing directory, so check that the share is mounted before you run it.
 
@@ -513,6 +509,8 @@ Persistent=true
 WantedBy=timers.target
 ```
 
+The service reads `pass`, so it needs your GPG key unlocked, as in [step 8](#8-schedule-the-backups).
+
 Then enable the timer, run the service once, and read its log:
 
 ```sh
@@ -538,8 +536,10 @@ journalctl --user -u backup-youtube.service -n 50
 | `rclone copyto` `failed` | Run `rclone lsd <remote>:` in your shell. If that fails, run `rclone config reconnect <remote>:`. If it works, the service is missing `RCLONE_PASSWORD_COMMAND`. |
 | `isn't the JSON file of an OAuth client` | `credentials` points at something else, or the client isn't a **Desktop app** ([step 2](#2-create-the-project-and-oauth-client)). |
 | `Another backup_gmail.py run is in progress` | Wait for it, for example the first run started by hand. |
-| `No cookie file at <path>` | [Export your cookies](#export-your-cookies) to that path. |
-| `No playlists found` or `yt-dlp could not read <url>` | The cookies have probably expired. Export them again. yt-dlp prints its own reason above the message. |
+| `pass show backup-youtube/refresh-token` `failed` | Run `backup_youtube.py --auth`. |
+| `YouTube API error 403` saying the API is disabled or not used in the project | Enable the API ([step 3](#3-rename-the-project-and-enable-the-apis)), wait a few minutes, and retry. |
+| `No playlists found` | Sign in again with `--auth`, and choose the account or channel that has the playlists. |
+| `Not public, skipped` | The video is private or deleted. The script never downloads these. |
 | YouTube downloads start failing | Update yt-dlp: `uv run --upgrade --script scripts/backup_youtube.py --list`, from the repository root. |
 
 A calendar that Google refuses to share is listed in the archive's manifest, the rest are still backed up, and the run exits 1. If it's permanent, add it to `exclude`.
@@ -549,7 +549,7 @@ A calendar that Google refuses to share is listed in the archive's manifest, the
 - **One machine or both scripts:** remove the app at <https://myaccount.google.com/connections>, and delete the `refresh-token` entries from `pass`.
 - **A leaked client secret:** gcloud can't do this. Add a new secret on the client's page under [Clients](https://console.cloud.google.com/auth/clients), replace the `pass` entry with the new JSON file, then delete the old secret. Do the same if you lose the secret. rclone uses this client too, so update it with `rclone config`.
 - **rclone:** remove the app at <https://myaccount.google.com/connections> or under [Dropbox's connected apps](https://www.dropbox.com/account/connected_apps), then run `rclone config delete <remote>`.
-- **YouTube:** run `systemctl --user disable --now backup-youtube.timer` and delete `~/.config/backup-youtube/cookies.txt`.
+- **YouTube:** run `systemctl --user disable --now backup-youtube.timer` then run `pass rm backup-youtube/refresh-token`.
 - **Everything for Gmail and Calendar:** disable the timers, then delete the Google Cloud project. Get its ID before you remove the `pass` entry.
 
   ```sh

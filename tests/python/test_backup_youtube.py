@@ -5,11 +5,10 @@
 # ///
 """Tests for scripts/backup_youtube.py. Run from the repo root: uv run tests/python/test_backup_youtube.py
 
-yt-dlp is never run and the filesystem is only a temporary folder.
+yt-dlp, pass and Google are never called, and the filesystem is only a temporary folder.
 """
 
 import importlib.util
-import json
 import logging
 import subprocess
 import sys
@@ -33,8 +32,16 @@ def tearDownModule():
     logging.disable(logging.NOTSET)
 
 
-def completed(entries, returncode=0):
-    return subprocess.CompletedProcess([], returncode, json.dumps({"entries": entries}))
+def completed(returncode=0, stdout=""):
+    return subprocess.CompletedProcess([], returncode, stdout, "")
+
+
+class FakeApi:
+    def __init__(self, **items):
+        self.items = items
+
+    def get_all(self, path, **params):
+        return self.items.get(path, [])
 
 
 class TempDirTest(unittest.TestCase):
@@ -44,27 +51,58 @@ class TempDirTest(unittest.TestCase):
         self.folder = Path(tmp.name)
 
 
-class TestFetchEntries(unittest.TestCase):
-    def test_nonzero_exit_raises_backup_error(self):
-        run = mock.patch.object(by.subprocess, "run", return_value=completed([], returncode=1))
+class TestReadClient(unittest.TestCase):
+    def test_non_desktop_client_raises_backup_error(self):
+        run = mock.patch.object(by.subprocess, "run", return_value=completed(stdout="{}"))
 
         with run, self.assertRaises(by.BackupError):
-            by.fetch_entries(["yt-dlp"], "url")
+            by.read_client("pass:gcp/client.json")
+
+
+class TestYouTubeApiGetAll(unittest.TestCase):
+    def test_every_page_is_returned(self):
+        pages = [{"items": [1], "nextPageToken": "n"}, {"items": [2]}]
+        api = by.YouTubeApi("token")
+
+        with mock.patch.object(api, "get", side_effect=pages):
+            items = api.get_all("playlists")
+
+        self.assertEqual(items, [1, 2])
 
 
 class TestListPlaylists(unittest.TestCase):
-    def test_entries_are_returned_with_builtin_playlists(self):
-        entries = [{"url": "https://www.youtube.com/playlist?list=PL1", "title": "Music"}]
-        with mock.patch.object(by.subprocess, "run", return_value=completed(entries)):
-            playlists = by.list_playlists(["yt-dlp"])
+    def test_liked_videos_are_added(self):
+        api = FakeApi(
+            playlists=[{"id": "PL1", "snippet": {"title": "Music"}}],
+            channels=[{"contentDetails": {"relatedPlaylists": {"likes": "LL"}}}],
+        )
 
-        self.assertEqual([p.id for p in playlists], ["PL1", "LL", "WL"])
+        playlists = by.list_playlists(api)
 
-    def test_no_entries_raises_backup_error(self):
-        run = mock.patch.object(by.subprocess, "run", return_value=completed([]))
+        self.assertEqual([p.id for p in playlists], ["PL1", "LL"])
 
-        with run, self.assertRaises(by.BackupError):
-            by.list_playlists(["yt-dlp"])
+    def test_no_playlists_raises_backup_error(self):
+        with self.assertRaises(by.BackupError):
+            by.list_playlists(FakeApi())
+
+
+class TestListVideos(unittest.TestCase):
+    def test_item_gives_id_title_and_privacy(self):
+        item = {
+            "snippet": {"title": "T", "resourceId": {"videoId": "abc"}},
+            "status": {"privacyStatus": "unlisted"},
+        }
+
+        videos = by.list_videos(FakeApi(playlistItems=[item]), by.Playlist("PL1", "Music"))
+
+        self.assertEqual(videos, [by.Video("abc", "T", "unlisted")])
+
+
+class TestYtdlpCommand(unittest.TestCase):
+    def test_command_has_no_sign_in(self):
+        command = by.ytdlp_command()
+
+        self.assertFalse([arg for arg in command if "cookies" in arg or "username" in arg])
 
 
 class TestParseSelection(unittest.TestCase):
@@ -125,7 +163,7 @@ class TestDownloadVideo(unittest.TestCase):
     def test_force_adds_overwrite_flag(self):
         for force in (False, True):
             with self.subTest(force=force):
-                with mock.patch.object(by.subprocess, "run", return_value=completed([])) as run:
+                with mock.patch.object(by.subprocess, "run", return_value=completed()) as run:
                     by.download_video(["yt-dlp"], by.Video("abc", "T"), Path("x"), force)
 
                 self.assertEqual("--force-overwrites" in run.call_args.args[0], force)
@@ -133,14 +171,14 @@ class TestDownloadVideo(unittest.TestCase):
 
 class TestBackupPlaylist(TempDirTest):
     def backup(self, force):
-        videos = [by.Video("have", "A"), by.Video("new", "B"), by.Video("gone", "[Deleted video]")]
+        videos = [by.Video("have", "A"), by.Video("new", "B"), by.Video("hidden", "C", "private")]
         (self.folder / "Music").mkdir()
         (self.folder / "Music" / "A [have].mp4").touch()
         with (
             mock.patch.object(by, "list_videos", return_value=videos),
             mock.patch.object(by, "download_video", return_value=True) as download,
         ):
-            counts = by.backup_playlist([], by.Playlist("PL1", "Music"), self.folder, force)
+            counts = by.backup_playlist(None, [], by.Playlist("PL1", "Music"), self.folder, force)
         return counts, [c.args[1].id for c in download.call_args_list]
 
     def test_local_copy_is_skipped(self):
