@@ -217,12 +217,12 @@ class BackupError(Exception):
 
 
 def run_cmd(
-    args: list[str], timeout: float | None = None, check: bool = False
+    args: list[str], timeout: float | None = None, check: bool = False, stdin: str | None = None
 ) -> subprocess.CompletedProcess:
     """Run a command and capture its output. Short external calls go through here."""
     logger.debug("Running: %s", " ".join(args))
     try:
-        proc = subprocess.run(args, capture_output=True, text=True, timeout=timeout)
+        proc = subprocess.run(args, capture_output=True, text=True, timeout=timeout, input=stdin)
     except FileNotFoundError:
         raise BackupError(f"`{args[0]}` is not installed") from None
     if check and proc.returncode != 0:

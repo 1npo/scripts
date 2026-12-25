@@ -441,11 +441,12 @@ class TestAuth(GoogleTestCase):
     def test_saves_token_to_pass_and_asks_only_for_read_only_access(self):
         calls = []
 
-        def fake(args, timeout=None, check=False, stdin=None):
-            calls.append((args, stdin))
+        def fake(args, **kwargs):
+            calls.append((args, kwargs["input"]))
             return bg.subprocess.CompletedProcess(args, 0, "", "")
 
-        self.patch(bg, "run_cmd", fake)
+        # Faked below run_cmd, so that its signature is tested too.
+        self.patch(bg.subprocess, "run", fake)
         self.google.token_reply = (200, {"access_token": "access", "refresh_token": "refresh"})
 
         code, query, out = self.sign_in("pass:gmail/token")
