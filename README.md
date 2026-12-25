@@ -9,7 +9,7 @@ A collection of various useful scripts
 | [`backup_gcal.py`](scripts/backup_gcal.py) | Backs up all your Google Calendars to encrypted archives, uploaded to local, rclone or rsync destinations. |
 | [`backup_gmail.py`](scripts/backup_gmail.py) | Backs up a whole Gmail account to encrypted archives, uploaded to local, rclone or rsync destinations. |
 | [`backup_nas.py`](scripts/backup_nas.py) | Makes encrypted, incremental backups of a NAS share to one or more [restic](https://restic.net) repositories. |
-| [`backup_pass.py`](scripts/backup_pass.py) | Backs up your [pass](https://www.passwordstore.org) store to your Bitwarden vault, as secure notes. |
+| [`backup_pass.py`](scripts/backup_pass.py) | Backs up each machine's [pass](https://www.passwordstore.org) store, decrypted, to your Bitwarden vault, and restores it (needs Bitwarden Premium). |
 | [`backup_youtube.py`](scripts/backup_youtube.py) | Downloads the public videos in your YouTube playlists, one folder per playlist. |
 | [`ovpn.py`](scripts/ovpn.py) | Connects to NordVPN with OpenVPN, using NordVPN's recommended US server by default. |
 
@@ -21,7 +21,7 @@ Run these from the repository root, after [installing](#install). Each script li
 scripts/backup_gmail.py example-config     # print a commented config to start from
 scripts/backup_gcal.py run --dry-run       # count events, write nothing
 scripts/backup_nas.py status               # latest snapshot, size and disk usage of each repository
-scripts/backup_pass.py --dry-run           # show which notes would change
+scripts/backup_pass.py list                # list the pass backups in your Bitwarden vault
 scripts/backup_youtube.py --list           # list your playlists
 scripts/ovpn.py --tcp                      # connect over TCP instead of UDP
 ```
