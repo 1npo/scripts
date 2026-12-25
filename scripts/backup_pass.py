@@ -3,55 +3,68 @@
 # requires-python = ">=3.11"
 # dependencies = []
 # ///
-"""Back up pass password stores to your Bitwarden vault, one archive per store.
+"""Back up and restore pass password stores through your Bitwarden vault.
 
 Test: tests/python/test_backup_pass.py
 Run:  uv run tests/python/test_backup_pass.py   (from the repo root)
 
-    backup_pass.py                                  # back up your default store
-    backup_pass.py ~/.password-store ~/work-store   # back up several stores
-    backup_pass.py ~/work-store --name work         # choose the name in Bitwarden
-    backup_pass.py --dry-run                        # show what would change, write nothing
+    backup_pass.py backup                    # back up this machine's store
+    backup_pass.py backup --dry-run          # show whether it changed, write nothing
+    backup_pass.py list                      # the stores in the vault and their versions
+    backup_pass.py restore                   # restore this machine's newest backup
+    backup_pass.py restore laptop --gpg-id you@example.com   # another machine's, on a new one
 
-Each store becomes one Bitwarden item, "pass store: <name>", with a .tar.gz of the whole
-store attached, including its git history. The name is the store's folder name without a
-leading dot, so give --name to stores whose folders are named alike, on this machine or
-another. Without arguments, the store is $PASSWORD_STORE_DIR, or ~/.password-store.
+Each machine's store becomes one Bitwarden item, "pass store: <name>", with a .tar.gz of
+its entries attached. The name is the machine's hostname unless you pass --name. The store
+is $PASSWORD_STORE_DIR, or ~/.password-store, unless you pass --store (backup) or --to
+(restore).
 
-Nothing is decrypted: the files in the archive stay encrypted with your GPG key. Back up
-that key separately, because the archive is useless without it.
+The entries in the archive are DECRYPTED, so that no machine's GPG key is needed to restore
+them: Bitwarden's encryption is what protects them. Anyone who can open your vault can read
+every password of every machine backed up. The plaintext archive is only written to
+memory-backed storage ($XDG_RUNTIME_DIR, else /dev/shm) and deleted right after.
 
-A new archive is attached only when the store's files have changed, and the newest 5 are
-kept (--keep). To restore one:
+A new archive is uploaded only when the store has changed, and the newest 5 are kept
+(--keep). Nothing is uploaded if any entry can't be decrypted.
 
-    bw list items --search "pass store: <name>"      # the item's id and attachment names
-    bw get attachment <file name> --itemid <id> --output ./
-    mkdir restored && tar -xzf <file name> -C restored
+restore encrypts every entry again with one GPG key: --gpg-id, else the key of the store
+being replaced, else the key of your default store. If the target folder isn't empty it
+needs --force, which first renames it to <folder>.bak-<time>. Entries are replaced, not
+merged. If the old store used git, its history is kept and the restore is committed.
 
-Requirements: uv, the Bitwarden CLI (bw) and Bitwarden Premium, which attachments need.
-Run `bw login` once first. The script uses $BW_SESSION if it is set. Otherwise it asks for
-your master password, and locks the vault again when it is done.
+Not backed up: the store's git history, per-folder .gpg-id files, and files that aren't
+entries, such as extensions.
+
+Requirements: uv, pass, the Bitwarden CLI (bw) and Bitwarden Premium, which attachments
+need. Run `bw login` once first. The script uses $BW_SESSION if it is set. Otherwise it
+asks for your master password, and locks the vault again when it is done.
 """
 
 import argparse
 import base64
 import hashlib
+import io
 import json
 import logging
 import os
 import re
+import shutil
+import socket
 import subprocess
 import sys
 import tarfile
 import tempfile
 import typing as t
 from datetime import UTC, datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 logger = logging.getLogger(__name__)
 
 ITEM_PREFIX = "pass store: "
 BW_TIMEOUT_SECONDS = 300  # uploads can be slow
+PASS_TIMEOUT_SECONDS = 300  # pinentry may be waiting for you
+ENTRY_SUFFIX = ".txt"  # of the decrypted entries in an archive
+STAMP_FORMAT = "%Y%m%d-%H%M%S"
 DEFAULT_KEEP = 5
 LOGIN = 1
 
@@ -66,43 +79,87 @@ def default_store() -> Path:
     return Path(os.environ.get("PASSWORD_STORE_DIR") or "~/.password-store")
 
 
-def store_name(store: Path) -> str:
-    return store.expanduser().absolute().name.lstrip(".")
+def default_name() -> str:
+    return socket.gethostname().split(".")[0]
 
 
-def check_store(store: Path) -> Path:
-    resolved = store.expanduser().resolve()
-    if not (resolved / ".gpg-id").is_file():
-        raise BackupError(f"Not a pass store (no .gpg-id file): {store}")
-    return resolved
-
-
-def store_hash(store: Path) -> str:
-    """A hash of the store's file names and contents. Git's own files don't count."""
-    digest = hashlib.sha256()
-    for path in sorted(store.rglob("*")):
+def list_entries(store: Path) -> list[str]:
+    entries = []
+    for path in store.rglob("*.gpg"):
         relative = path.relative_to(store)
-        if ".git" in relative.parts:
-            continue
-        if path.is_symlink():
-            content = os.readlink(path).encode()
-        elif path.is_file():
-            content = path.read_bytes()
-        else:
-            continue
-        for part in (relative.as_posix().encode(), content):
+        if path.is_file() and not any(part.startswith(".") for part in relative.parts):
+            entries.append(relative.as_posix().removesuffix(".gpg"))
+    return sorted(entries)
+
+
+def store_hash(store: Path, entries: list[str]) -> str:
+    """A hash of the entries' names and encrypted files, so that nothing needs decrypting."""
+    digest = hashlib.sha256()
+    for entry in entries:
+        for part in (entry.encode(), (store / f"{entry}.gpg").read_bytes()):
             digest.update(len(part).to_bytes(8, "big") + part)
     return digest.hexdigest()[:16]
 
 
-def write_archive(store: Path, target: Path) -> None:
-    with tarfile.open(target, "w:gz") as archive:
-        for child in sorted(store.iterdir()):
-            archive.add(child, arcname=child.name)
+def run_pass(args: list[str], store: Path, stdin: bytes | None = None) -> bytes:
+    env = {**os.environ, "PASSWORD_STORE_DIR": str(store)}
+    env.pop("PASSWORD_STORE_KEY", None)  # would override the store's .gpg-id
+    # Without this, pass commits to any git repository that happens to surround the store.
+    env["GIT_CEILING_DIRECTORIES"] = str(store.parent)
+    try:
+        proc = subprocess.run(
+            ["pass", *args],
+            input=stdin,
+            capture_output=True,
+            env=env,
+            timeout=PASS_TIMEOUT_SECONDS,
+            check=False,
+        )
+    except FileNotFoundError:
+        raise BackupError("`pass` is not installed") from None
+    except subprocess.TimeoutExpired:
+        raise BackupError(f"`pass {args[0]}` timed out") from None
+    if proc.returncode != 0:
+        detail = proc.stderr.decode(errors="replace").strip()
+        raise BackupError(f"`pass {args[0]} {args[-1]}` failed: {detail}")
+    return proc.stdout
+
+
+def make_archive(store: Path, entries: list[str]) -> bytes:
+    """A .tar.gz of the decrypted entries."""
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
+        for entry in entries:
+            content = run_pass(["show", "--", entry], store)
+            member = tarfile.TarInfo(entry + ENTRY_SUFFIX)
+            member.size = len(content)
+            archive.addfile(member, io.BytesIO(content))
+    return buffer.getvalue()
+
+
+def read_archive(path: Path) -> dict[str, bytes]:
+    """Entry names and contents. Nothing is extracted to disk."""
+    entries = {}
+    with tarfile.open(path, "r:gz") as archive:
+        for member in archive:
+            name = PurePosixPath(member.name)
+            unsafe = name.is_absolute() or any(part.startswith(".") for part in name.parts)
+            if unsafe or not member.isfile() or not member.name.endswith(ENTRY_SUFFIX):
+                raise BackupError(f"Unexpected file in the archive: {member.name}")
+            entries[member.name.removesuffix(ENTRY_SUFFIX)] = archive.extractfile(member).read()
+    return entries
+
+
+def memory_dir() -> str:
+    """Where plaintext may be written: storage that never reaches a disk (swap aside)."""
+    for folder in (os.environ.get("XDG_RUNTIME_DIR"), "/dev/shm"):
+        if folder and os.path.isdir(folder) and os.access(folder, os.W_OK):
+            return folder
+    raise BackupError("No memory-backed folder: set XDG_RUNTIME_DIR")
 
 
 def archive_name(name: str, digest: str, now: datetime) -> str:
-    return f"{name}-{now:%Y%m%d-%H%M%S}-{digest}.tar.gz"
+    return f"{name}-{now:{STAMP_FORMAT}}-{digest}.tar.gz"
 
 
 def archives(item: Item, name: str) -> list[Item]:
@@ -110,6 +167,10 @@ def archives(item: Item, name: str) -> list[Item]:
     pattern = re.compile(re.escape(name) + r"-\d{8}-\d{6}-[0-9a-f]{16}\.tar\.gz")
     found = [a for a in item.get("attachments") or [] if pattern.fullmatch(a["fileName"])]
     return sorted(found, key=lambda a: a["fileName"])
+
+
+def version_of(attachment: Item, name: str) -> str:
+    return attachment["fileName"].removeprefix(f"{name}-")[:15]
 
 
 class Bitwarden:
@@ -165,13 +226,17 @@ class Bitwarden:
     def sync(self) -> None:
         self.run("sync")
 
-    def find_item(self, name: str) -> Item | None:
-        title = ITEM_PREFIX + name
-        found = json.loads(self.run("list", "items", "--search", title))
-        matches = [item for item in found if item["name"] == title]
-        if len(matches) > 1:
-            raise BackupError(f'Several items are named "{title}". Keep one of them.')
-        return matches[0] if matches else None
+    def stores(self) -> dict[str, Item]:
+        """The backup items in the vault, by store name."""
+        found: dict[str, Item] = {}
+        for item in json.loads(self.run("list", "items", "--search", ITEM_PREFIX.strip())):
+            if not item["name"].startswith(ITEM_PREFIX):
+                continue
+            name = item["name"].removeprefix(ITEM_PREFIX)
+            if name in found:
+                raise BackupError(f'Several items are named "{item["name"]}". Keep one of them.')
+            found[name] = item
+        return found
 
     def create_item(self, name: str) -> Item:
         return self.send(
@@ -181,6 +246,11 @@ class Bitwarden:
     def attach(self, item: Item, path: Path) -> None:
         self.run("create", "attachment", "--file", str(path), "--itemid", item["id"])
 
+    def download(self, item: Item, attachment: Item, path: Path) -> None:
+        self.run(
+            "get", "attachment", attachment["id"], "--itemid", item["id"], "--output", str(path)
+        )
+
     def delete_attachment(self, item: Item, attachment: Item) -> None:
         self.run("delete", "attachment", attachment["id"], "--itemid", item["id"])
 
@@ -188,21 +258,27 @@ class Bitwarden:
         self.run("delete", "item", item["id"])
 
 
-def backup_store(vault: Bitwarden, name: str, store: Path, keep: int, dry_run: bool) -> None:
-    digest = store_hash(store)
-    item = vault.find_item(name)
+def backup(vault: Bitwarden, name: str, store: Path, keep: int, dry_run: bool) -> None:
+    store = store.expanduser().resolve()
+    entries = list_entries(store)
+    if not entries:
+        raise BackupError(f"No entries in {store}")
+    digest = store_hash(store, entries)
+
+    item = vault.stores().get(name)
     old = archives(item, name) if item else []
     if old and old[-1]["fileName"].endswith(f"-{digest}.tar.gz"):
         logger.info("%s: unchanged", name)
         return
     if dry_run:
-        logger.info("%s: would upload a new archive of %s", name, store)
+        logger.info("%s: would upload %d entries from %s", name, len(entries), store)
         return
 
     filename = archive_name(name, digest, datetime.now(UTC))
-    with tempfile.TemporaryDirectory() as tmp:
+    content = make_archive(store, entries)
+    with tempfile.TemporaryDirectory(dir=memory_dir()) as tmp:
         path = Path(tmp) / filename
-        write_archive(store, path)
+        path.write_bytes(content)
         created = item is None
         if item is None:
             item = vault.create_item(name)
@@ -212,7 +288,7 @@ def backup_store(vault: Bitwarden, name: str, store: Path, keep: int, dry_run: b
             if created:  # don't leave an item with nothing in it
                 vault.delete_item(item)
             raise
-    logger.info("%s: uploaded %s", name, filename)
+    logger.info("%s: uploaded %d entries as %s", name, len(entries), filename)
 
     # Only after the upload worked. The new archive counts towards `keep`.
     for attachment in old[: max(len(old) - keep + 1, 0)]:
@@ -220,35 +296,95 @@ def backup_store(vault: Bitwarden, name: str, store: Path, keep: int, dry_run: b
         logger.info("%s: deleted old archive %s", name, attachment["fileName"])
 
 
-def backup(vault: Bitwarden, stores: dict[str, Path], keep: int, dry_run: bool) -> int:
-    stores = {name: check_store(store) for name, store in stores.items()}
-    failed = 0
-    vault.unlock()
+def list_backups(vault: Bitwarden) -> None:
+    stores = vault.stores()
+    if not stores:
+        logger.info("No backups in the vault")
+    for name, item in sorted(stores.items()):
+        print(name)
+        for attachment in reversed(archives(item, name)):
+            print(f"  {version_of(attachment, name)}  {attachment.get('sizeName', '')}".rstrip())
+
+
+def read_gpg_ids(store: Path) -> list[str]:
     try:
-        vault.sync()
-        for name, store in stores.items():
-            try:
-                backup_store(vault, name, store, keep, dry_run)
-            except (BackupError, OSError) as e:
-                logger.error("%s: %s", name, e)
-                failed += 1
+        lines = (store / ".gpg-id").read_text().splitlines()
+    except FileNotFoundError:
+        return []
+    return [line.split("#")[0].strip() for line in lines if line.split("#")[0].strip()]
+
+
+def is_used(folder: Path) -> bool:
+    return folder.exists() and (not folder.is_dir() or any(folder.iterdir()))
+
+
+def commit_restore(store: Path, message: str) -> None:
+    git = ["git", "-C", str(store)]
+    for command in (["add", "-A"], ["commit", "-m", message]):
+        proc = subprocess.run([*git, *command], capture_output=True, text=True, check=False)
+        if proc.returncode != 0:
+            logger.warning("Restored, but `git %s` failed: %s", command[0], proc.stderr.strip())
+            return
+
+
+def write_store(entries: dict[str, bytes], target: Path, gpg_ids: list[str], message: str) -> None:
+    """Encrypt the entries into a new folder, then put it in the target's place.
+
+    The target is untouched unless every entry was encrypted.
+    """
+    target.parent.mkdir(parents=True, exist_ok=True)
+    staging = Path(tempfile.mkdtemp(prefix=f"{target.name}.restore-", dir=target.parent))
+    try:
+        (staging / ".gpg-id").write_text("".join(f"{gpg_id}\n" for gpg_id in gpg_ids))
+        for entry, content in entries.items():
+            run_pass(["insert", "--multiline", "--force", "--", entry], staging, stdin=content)
+        has_git = (target / ".git").is_dir()
+        if has_git:
+            shutil.copytree(target / ".git", staging / ".git", symlinks=True)
+            if (target / ".gitattributes").is_file():
+                shutil.copy2(target / ".gitattributes", staging)
+        if is_used(target):
+            aside = target.with_name(f"{target.name}.bak-{datetime.now(UTC):{STAMP_FORMAT}}")
+            target.rename(aside)
+            logger.info("Moved the old store to %s", aside)
+        staging.rename(target)  # replaces an empty folder
     finally:
-        vault.lock()
-    return 1 if failed else 0
+        shutil.rmtree(staging, ignore_errors=True)
+    if has_git:
+        commit_restore(target, message)
 
 
-def named_stores(paths: list[Path], name: str | None) -> dict[str, Path]:
-    if name is not None:
-        if len(paths) != 1 or not name:
-            raise BackupError("--name takes a non-empty name and works with one store")
-        return {name: paths[0]}
-    stores: dict[str, Path] = {}
-    for path in paths:
-        key = store_name(path)
-        if key in stores:
-            raise BackupError(f'Two stores are named "{key}". Back them up one by one with --name.')
-        stores[key] = path
-    return stores
+def restore(
+    vault: Bitwarden,
+    name: str,
+    target: Path,
+    version: str | None,
+    gpg_ids: list[str] | None,
+    force: bool,
+) -> None:
+    target = target.expanduser().resolve()
+    if is_used(target) and not force:
+        raise BackupError(f"{target} is not empty. --force moves it aside and restores.")
+    gpg_ids = gpg_ids or read_gpg_ids(target) or read_gpg_ids(default_store().expanduser())
+    if not gpg_ids:
+        raise BackupError("No GPG key to encrypt the entries with. Pass --gpg-id.")
+
+    stores = vault.stores()
+    if name not in stores:
+        raise BackupError(f'No backup named "{name}". Found: {", ".join(sorted(stores)) or "none"}')
+    item = stores[name]
+    found = archives(item, name)
+    if version:
+        found = [a for a in found if version_of(a, name) == version]
+    if not found:
+        raise BackupError(f'"{name}" has no such version. See `backup_pass.py list`.')
+
+    with tempfile.TemporaryDirectory(dir=memory_dir()) as tmp:
+        path = Path(tmp) / found[-1]["fileName"]
+        vault.download(item, found[-1], path)
+        entries = read_archive(path)
+    write_store(entries, target, gpg_ids, f"Restore {name} from {version_of(found[-1], name)}")
+    logger.info("Restored %d entries from %s to %s", len(entries), name, target)
 
 
 def positive(value: str) -> int:
@@ -259,32 +395,57 @@ def positive(value: str) -> int:
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Back up pass stores to Bitwarden.")
-    parser.add_argument(
-        "stores", nargs="*", type=Path, metavar="STORE", help="default: your pass store"
+    parser = argparse.ArgumentParser(description="Back up and restore pass stores with Bitwarden.")
+    commands = parser.add_subparsers(dest="command", required=True)
+
+    up = commands.add_parser("backup", help="back up this machine's store")
+    up.add_argument("--name", default=default_name(), help="default: the hostname (%(default)s)")
+    up.add_argument("--store", type=Path, default=default_store(), help="default: %(default)s")
+    up.add_argument(
+        "--keep", type=positive, default=DEFAULT_KEEP, help="versions kept (default: %(default)s)"
     )
-    parser.add_argument("--name", help="name in Bitwarden (one store only)")
-    parser.add_argument(
-        "--keep",
-        type=positive,
-        default=DEFAULT_KEEP,
-        help=f"archives kept per store (default: {DEFAULT_KEEP})",
+    up.add_argument("-n", "--dry-run", action="store_true", help="write nothing")
+
+    commands.add_parser("list", help="list the backups in the vault")
+
+    down = commands.add_parser("restore", help="restore a backup to a local store")
+    down.add_argument(
+        "name", nargs="?", default=default_name(), help="default: the hostname (%(default)s)"
     )
-    parser.add_argument("-n", "--dry-run", action="store_true", help="write nothing")
+    down.add_argument("--to", type=Path, default=default_store(), help="default: %(default)s")
+    down.add_argument("--version", help="as shown by list (default: the newest)")
+    down.add_argument(
+        "--gpg-id", action="append", help="key to encrypt with (repeatable)", metavar="ID"
+    )
+    down.add_argument("--force", action="store_true", help="move an existing store aside")
     return parser.parse_args(argv)
+
+
+def run(vault: Bitwarden, args: argparse.Namespace) -> None:
+    vault.unlock()
+    try:
+        vault.sync()
+        if args.command == "backup":
+            backup(vault, args.name, args.store, args.keep, args.dry_run)
+        elif args.command == "list":
+            list_backups(vault)
+        else:
+            restore(vault, args.name, args.to, args.version, args.gpg_id, args.force)
+    finally:
+        vault.lock()
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     logging.basicConfig(level="INFO", format="%(asctime)s [ %(levelname)-8s ] %(message)s")
     try:
-        stores = named_stores(args.stores or [default_store()], args.name)
-        return backup(Bitwarden(), stores, args.keep, args.dry_run)
-    except BackupError as e:
+        run(Bitwarden(), args)
+    except (BackupError, OSError, tarfile.TarError) as e:
         logger.error("%s", e)
         return 1
     except KeyboardInterrupt:
         return 130
+    return 0
 
 
 if __name__ == "__main__":
