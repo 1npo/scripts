@@ -207,6 +207,19 @@ class TestDownload(GoogleTestCase):
             self.download()
         self.assertNotIsInstance(caught.exception, bg.AccessError)
 
+    def test_digest_ignores_what_google_changes_on_its_own(self):
+        entry, events = self.google.account["fam#1@group"]
+        events[0]["attendees"] = [{"email": "a@x.com"}, {"email": "b@x.com"}]
+        events[0]["conferenceData"] = {"conferenceId": "abc", "signature": "1"}
+        before = self.download().digest()
+        events[0]["updated"] = "2026-01-01T00:00:00.000Z"
+        events[0]["attendees"].reverse()
+        events[0]["conferenceData"]["signature"] = "2"
+        entry.update(colorId="7", backgroundColor="#000000", selected=True, hidden=True)
+        self.assertEqual(self.download().digest(), before)
+        events[0]["attendees"].pop()
+        self.assertNotEqual(self.download().digest(), before)
+
     def test_digest_ignores_etags_but_not_changes(self):
         before = self.download().digest()
         events = self.google.account["fam#1@group"][1]
@@ -442,6 +455,10 @@ path = "{self.share}"
 
     def test_second_run_archives_only_changes(self):
         self.run_script("run")
+        self.assertEqual(self.run_script("run"), 0)
+        self.assertEqual(len(self.archives()), 1)
+        for event in self.google.account["hol@group"][1]:
+            event["updated"] = "2026-01-01T00:00:00.000Z"
         self.assertEqual(self.run_script("run"), 0)
         self.assertEqual(len(self.archives()), 1)
         first = self.archives()[0]

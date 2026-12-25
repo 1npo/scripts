@@ -26,9 +26,10 @@ How it works
 3. Each archive is a full snapshot, so an event you delete from Google is missing from later
    archives but still in earlier ones. That makes `keep_last` your undo window: archives
    are made only when something changed, and the default keeps 30 of them.
-4. If anything changed since the last upload (or with `run --force`), the files are streamed
-   into a .tar.gz and encrypted with age or gpg. Calendar data is never written to disk
-   unencrypted.
+4. If an event or calendar changed since the last upload (or with `run --force`), the files
+   are streamed into a .tar.gz and encrypted with age or gpg. Calendar data is never written
+   to disk unencrypted. Timestamps Google rewrites on its own, list order, and how a
+   calendar is displayed (color, shown or hidden) don't count as changes.
 5. The archive is uploaded to every destination: a local folder (such as a mounted
    share), an rclone remote (Google Drive, Dropbox, S3, SFTP, and so on), or an
    rsync target. Old archives are pruned (`keep_last`) on local and rclone destinations.
@@ -138,6 +139,11 @@ HTTP_TIMEOUT_SECONDS = 60
 HTTP_ATTEMPTS = 6
 AUTH_TIMEOUT_SECONDS = 600
 RATE_LIMIT_REASONS = {"rateLimitExceeded", "userRateLimitExceeded"}
+# Ignored when deciding whether anything changed (the archive still has them). A real edit
+# also changes some other field. "signature" belongs to an event's video call.
+VOLATILE_KEYS = {"etag", "updated", "signature"}
+# How a calendar is shown in your list, not what's in it.
+DISPLAY_KEYS = {"colorId", "backgroundColor", "foregroundColor", "selected", "hidden"}
 
 EXAMPLE_CONFIG = """\
 # backup-gcal config. Strings written as "pass:<entry>" are read from `pass` at runtime.
@@ -595,18 +601,25 @@ class Snapshot:
         return sum(len(c["events"]) for c in self.calendars)
 
     def digest(self) -> str:
-        """Hash of the content. Etags can change when nothing else does, so they're left out."""
-
-        def strip(value: t.Any) -> t.Any:
-            if isinstance(value, dict):
-                return {k: strip(v) for k, v in value.items() if k != "etag"}
-            if isinstance(value, list):
-                return [strip(v) for v in value]
-            return value
-
-        calendars = [{"calendar": c["calendar"], "events": c["events"]} for c in self.calendars]
-        data = json.dumps([strip(calendars), sorted(self.failed)], sort_keys=True)
+        """Hash of what's in the calendars, to tell whether a new archive is worth making."""
+        calendars = [
+            {
+                "calendar": {k: v for k, v in c["calendar"].items() if k not in DISPLAY_KEYS},
+                "events": c["events"],
+            }
+            for c in self.calendars
+        ]
+        data = json.dumps([comparable(calendars), sorted(self.failed)], sort_keys=True)
         return hashlib.sha256(data.encode()).hexdigest()
+
+
+def comparable(value: t.Any) -> t.Any:
+    """API data without what Google can change on its own: VOLATILE_KEYS and list order."""
+    if isinstance(value, dict):
+        return {k: comparable(v) for k, v in value.items() if k not in VOLATILE_KEYS}
+    if isinstance(value, list):
+        return sorted((comparable(v) for v in value), key=lambda v: json.dumps(v, sort_keys=True))
+    return value
 
 
 def download(api: t.Any, entries: list[dict]) -> Snapshot:
