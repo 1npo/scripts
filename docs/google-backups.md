@@ -408,7 +408,7 @@ journalctl --user -u backup-gmail.service --since -7d
 ls -l /mnt/net/apothiki/Backups/gmail /mnt/net/apothiki/Backups/gcal
 ```
 
-A quiet night makes no new archive: both scripts upload only when something changed.
+A quiet night makes no new archive. Gmail makes one only when there's new mail (an edited draft counts), so deleting or relabeling mail doesn't. Calendar makes one only when an event or calendar changes, not when Google rewrites a timestamp or you change how a calendar is displayed.
 
 | | Gmail | Calendar |
 |---|---|---|

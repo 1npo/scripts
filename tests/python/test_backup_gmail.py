@@ -19,6 +19,7 @@ import importlib.util
 import io
 import json
 import logging
+import os
 import shutil
 import subprocess
 import sys
@@ -242,6 +243,50 @@ class TestSync(unittest.TestCase):
 
         reloaded = bg.State(self.tmp / "state.json")
         self.assertEqual(reloaded.seen, {"64", "65"})
+
+
+@unittest.skipUnless(shutil.which("gpg"), "gpg not installed")
+class TestRunTwice(unittest.TestCase):
+    def test_no_new_mail_makes_no_archive(self):
+        tmp = Path(tempfile.mkdtemp())  # short path: gpg-agent's socket name has a length limit
+        self.addCleanup(shutil.rmtree, tmp, True)
+        share = tmp / "share"
+        share.mkdir()
+        (tmp / "gnupg").mkdir(mode=0o700)
+        config = tmp / "config.toml"
+        config.write_text(f"""
+[gmail]
+credentials = "client.json"
+refresh_token = "refresh"
+[encryption]
+method = "gpg"
+passphrase = "correct horse"
+[[destinations]]
+name = "share"
+type = "local"
+path = "{share}"
+""")
+        account = make_account()
+
+        def run():
+            argv = ["-c", str(config), "--state-dir", str(tmp / "state"), "run"]
+            self.assertEqual(bg.main(argv), 0)
+            return sorted(p.name for p in share.iterdir())
+
+        logging.disable(logging.CRITICAL)
+        self.addCleanup(logging.disable, logging.NOTSET)
+        self.addCleanup(os.umask, os.umask(0o022))
+        with (
+            mock.patch.dict(os.environ, {"GNUPGHOME": str(tmp / "gnupg")}),
+            mock.patch.object(bg, "connect", lambda *a: FakeGmail(account)),
+        ):
+            (first,) = run()
+            (share / first).rename(share / "gmail-20200101-000000.tar.gz.gpg")
+            self.assertEqual(run(), ["gmail-20200101-000000.tar.gz.gpg"])
+            del account["INBOX"]["65"], account[None]["65"]  # deleting mail isn't new mail
+            self.assertEqual(run(), ["gmail-20200101-000000.tar.gz.gpg"])
+            account[None]["1f4"] = msg("brand new")
+            self.assertEqual(len(run()), 2)
 
 
 class TestStateUpgrade(unittest.TestCase):
@@ -520,8 +565,6 @@ class TestEncryption(unittest.TestCase):
         self.addCleanup(shutil.rmtree, tmp, True)
         home = tmp / "gnupg"
         home.mkdir(mode=0o700)
-        import os
-
         os.environ["GNUPGHOME"] = str(home)
         self.addCleanup(os.environ.pop, "GNUPGHOME", None)
         mail = tmp / "mail"
