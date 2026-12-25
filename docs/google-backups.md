@@ -10,21 +10,20 @@ This guide takes you from no Google Cloud project to [`backup_gmail.py`](../scri
 
 Each script's docstring has more on how it works and how to import a restored backup into a mail or calendar app.
 
-Google, Dropbox and rclone details were checked against their documentation on 2026-12-24. Consoles and prompts change from time to time, so trust what you see over this page. The console, rclone and timer steps haven't been run end to end from this guide.
+Google, Dropbox and rclone details were checked against their documentation on 2026-12-24. Consoles and prompts change from time to time, so trust what you see over this page. The console, gcloud, rclone and timer steps haven't been run end to end from this guide.
 
 ## Contents
 
 - [Costs and limits](#costs-and-limits)
 - [1. Install the tools](#1-install-the-tools)
-- [2. Create the project and enable the APIs](#2-create-the-project-and-enable-the-apis)
-- [3. Configure the OAuth app](#3-configure-the-oauth-app)
-- [4. Create the OAuth client](#4-create-the-oauth-client)
-- [5. Choose the encryption key](#5-choose-the-encryption-key)
-- [6. Set up the destinations](#6-set-up-the-destinations)
-- [7. Write the configs](#7-write-the-configs)
-- [8. Sign in and run the first backups](#8-sign-in-and-run-the-first-backups)
-- [9. Schedule the backups](#9-schedule-the-backups)
-- [10. Check on them and restore](#10-check-on-them-and-restore)
+- [2. Create the project and OAuth client](#2-create-the-project-and-oauth-client)
+- [3. Name the project and enable the APIs](#3-name-the-project-and-enable-the-apis)
+- [4. Choose the encryption key](#4-choose-the-encryption-key)
+- [5. Set up the destinations](#5-set-up-the-destinations)
+- [6. Write the configs](#6-write-the-configs)
+- [7. Sign in and run the first backups](#7-sign-in-and-run-the-first-backups)
+- [8. Schedule the backups](#8-schedule-the-backups)
+- [9. Check on them and restore](#9-check-on-them-and-restore)
 - [Troubleshooting](#troubleshooting)
 - [Remove access](#remove-access)
 
@@ -56,43 +55,19 @@ Run these on the machine that runs the backups (`globule`).
 
    This assumes the repository's `scripts/` directory is on your `PATH`, as it is with encamp. Otherwise run them as `scripts/backup_gmail.py` from the repository root.
 
-## 2. Create the project and enable the APIs
+## 2. Create the project and OAuth client
 
-One project and one OAuth client serve both scripts. Each script still gets its own sign-in, limited to its own read-only scope.
+One project and one OAuth client serve both scripts and rclone. Each script still gets its own sign-in, limited to its own read-only scope.
 
-Sign in to the [Google Cloud console](https://console.cloud.google.com/) **as the Google account you're backing up**. A Personal mode app accepts sign-ins only from the account that created it.
+This is the one Google step done in the console: [gcloud](https://cloud.google.com/sdk/gcloud) has no command that sets up **Personal** mode (Google's setup for an app that only you use) or creates a Desktop app client. Personal mode needs no domain, home page, privacy policy, publishing or verification, and its sign-ins don't expire after 7 days.
 
-1. Open the project picker at the top of the page → **New project**. Name it, for example `personal-backups`, and create it.
-2. Make sure the new project is selected.
-3. Go to **APIs & Services** → **Library**, and enable:
-   - **Gmail API**
-   - **Google Calendar API**
-   - **Google Drive API**, for the Google Drive destination ([step 6](#google-drive))
-
-With the [gcloud CLI](https://cloud.google.com/sdk/gcloud), you can do the same from a terminal. Project IDs are unique across all of Google Cloud, so choose your own:
-
-```sh
-gcloud auth login
-gcloud projects create <project-id> --name=personal-backups
-gcloud services enable gmail.googleapis.com calendar-json.googleapis.com --project=<project-id>
-gcloud services enable drive.googleapis.com --project=<project-id>   # for the Google Drive destination
-```
-
-The rest of the setup has to be done in the console.
-
-## 3. Configure the OAuth app
-
-Use **Personal** mode, Google's setup for an app that only you use. It needs no domain, home page, privacy policy, publishing or verification, and its sign-ins don't expire after 7 days.
-
-1. Open <https://console.cloud.google.com/auth/overview/personal>.
-2. Check that the new project is selected, and complete the setup.
+1. Open <https://console.cloud.google.com/auth/overview/personal>, signed in **as the Google account you're backing up**. A Personal mode app accepts sign-ins only from the account that created it.
+2. Leave **Select Project** on **Create a new project**. It names the project `personal-mode-app`; [step 3](#3-name-the-project-and-enable-the-apis) renames it.
+3. Set **Application type** to **Desktop app**, and finish.
+4. Choose **Download JSON** for the new client. The full secret is shown only once. If you aren't offered the download, create another **Desktop app** client under **Clients**.
 
 > [!IMPORTANT]
 > Don't set the app up as **External** under **Branding** or **Audience**. The choice is permanent: an External project can't be switched to Personal, so you'd have to start again with a new project.
-
-## 4. Create the OAuth client
-
-Create a **Desktop app** client named `backup-scripts`, either during the Personal setup or under **Google Auth platform** → **Clients** → **Create client**. In the dialog that shows the new client, choose **Download JSON**. The console shows the full secret only once.
 
 Keep the file in `pass`, like other Google Cloud keys, and delete the download:
 
@@ -101,15 +76,26 @@ pass insert -m gcp/backup-scripts.json < ~/Downloads/client_secret_<id>.json
 pass show gcp/backup-scripts.json | cmp - ~/Downloads/client_secret_<id>.json && shred -u ~/Downloads/client_secret_<id>.json
 ```
 
-Both scripts read this entry through their `credentials` setting. To use a plain file instead, set `credentials` to its path.
+Both scripts read this entry through their `credentials` setting. To use a plain file instead, set `credentials` to its path. Google deletes OAuth clients that go unused for six months, and emails you 30 days before.
 
-If you lose the secret, add a new one on the client's page in the console, then replace the `pass` entry with the new JSON file. Google deletes OAuth clients that go unused for six months, and emails you 30 days before.
+## 3. Name the project and enable the APIs
 
-## 5. Choose the encryption key
+[Install the gcloud CLI](https://cloud.google.com/sdk/docs/install), then run these in one shell. The project ID comes from the client file:
+
+```sh
+gcloud auth login   # the same account as step 2
+project=$(pass show gcp/backup-scripts.json | jq -r .installed.project_id)
+gcloud projects update "$project" --name=personal-backups
+gcloud services enable gmail.googleapis.com calendar-json.googleapis.com drive.googleapis.com --project="$project"
+```
+
+`drive.googleapis.com` is only for the Google Drive destination ([step 4](#google-drive)).
+
+## 4. Choose the encryption key
 
 Your archives hold your mail and calendars, and they sit on the NAS, Google Drive and Dropbox. The scripts encrypt each one before uploading it, so that access to those places doesn't expose them. There's no unencrypted option.
 
-Use the GnuPG key you already have for `pass`. Get its fingerprint, for [step 7](#7-write-the-configs):
+Use the GnuPG key you already have for `pass`. Get its fingerprint, for [step 6](#6-write-the-configs):
 
 ```sh
 encamp secrets status    # the "GnuPG key" line
@@ -120,7 +106,7 @@ Without this key the archives can't be read, so keep its [offline backup](https:
 > [!TIP]
 > `globule` can decrypt the archives with this key. To prevent that, use [age](https://age-encryption.org/) instead (`sudo apt install age`): run `age-keygen` on another machine, save its output in Bitwarden only, and put the `age1...` public key in `recipients` with `method = "age"`.
 
-## 6. Set up the destinations
+## 5. Set up the destinations
 
 Each script uploads every archive to all of its destinations. A run counts as successful only when all of them succeed.
 
@@ -174,14 +160,9 @@ rclone also rewrites this file when it refreshes a token, so `encamp status` can
 > [!IMPORTANT]
 > A copy in the Google account you're backing up is lost along with that account. Keep the other destinations too.
 
-rclone needs its own OAuth client: its shared one is being retired during 2026. This uses the project from [step 2](#2-create-the-project-and-enable-the-apis), with the Drive API enabled. Because the app is in Personal mode, the copies go to the same Google account.
+rclone needs your own OAuth client: its shared one is being retired during 2026. Use the one from [step 2](#2-create-the-project-and-oauth-client), with the Drive API enabled ([step 3](#3-name-the-project-and-enable-the-apis)). Because the app is in Personal mode, the copies go to the same Google account.
 
-1. Go to **Google Auth platform** → **Clients** → **Create client**. Choose **Desktop app**, name it `rclone`, and choose **Download JSON**. Store it as in [step 4](#4-create-the-oauth-client):
-
-   ```sh
-   pass insert -m gcp/rclone.json < ~/Downloads/client_secret_<id>.json
-   pass show gcp/rclone.json | cmp - ~/Downloads/client_secret_<id>.json && shred -u ~/Downloads/client_secret_<id>.json
-   ```
+1. Have the client file in `pass` ([step 2](#2-create-the-project-and-oauth-client)).
 
 2. Run `rclone config`, choose `n` (**New remote**), and answer:
 
@@ -189,8 +170,8 @@ rclone needs its own OAuth client: its shared one is being retired during 2026. 
    |---|---|
    | `name>` | `gdrive` |
    | `Storage>` | `drive` |
-   | `client_id>` | Output of `pass show gcp/rclone.json \| jq -r .installed.client_id` |
-   | `client_secret>` | Output of `pass show gcp/rclone.json \| jq -r .installed.client_secret` |
+   | `client_id>` | Output of `pass show gcp/backup-scripts.json \| jq -r .installed.client_id` |
+   | `client_secret>` | Output of `pass show gcp/backup-scripts.json \| jq -r .installed.client_secret` |
    | `scope>` | `drive.file` (**Access to files created by rclone only**) |
    | Anything else | Press Enter for the default |
 
@@ -252,11 +233,11 @@ rclone about gdrive:                # free space
 rclone about dropbox:
 ```
 
-Make sure each has room for `keep_last` archives from both scripts ([step 10](#10-check-on-them-and-restore)).
+Make sure each has room for `keep_last` archives from both scripts ([step 9](#9-check-on-them-and-restore)).
 
 If a sign-in stops working, renew it with `rclone config reconnect gdrive:` (or `dropbox:`).
 
-## 7. Write the configs
+## 6. Write the configs
 
 1. Create both files. This overwrites nothing:
 
@@ -273,7 +254,7 @@ If a sign-in stops working, renew it with `rclone config reconnect gdrive:` (or 
    | Setting | Value |
    |---|---|
    | `[encryption] method` | `gpg` |
-   | `[encryption] recipients` | `["<key fingerprint>"]` from [step 5](#5-choose-the-encryption-key) |
+   | `[encryption] recipients` | `["<key fingerprint>"]` from [step 4](#4-choose-the-encryption-key) |
    | `path` of the `nas` destination | `/mnt/net/apothiki/Backups/gmail` or `.../gcal` |
    | The `gdrive` destination | Keep it |
    | A `dropbox` destination | Add the block below |
@@ -291,7 +272,7 @@ Delete the block of any destination you don't set up: a missing one fails the ru
 
 A Gmail config with `user`, `password` and `host` is from the older app password version, and fails with `missing required key`. Follow **Moving from an app password** in the [`backup_gmail.py`](../scripts/backup_gmail.py) docstring. Your downloaded mail carries over.
 
-## 8. Sign in and run the first backups
+## 7. Sign in and run the first backups
 
 1. Sign in once for each script, with the account that created the project.
 
@@ -331,11 +312,11 @@ A Gmail config with `user`, `password` and `host` is from the older app password
 > [!IMPORTANT]
 > The downloaded mail in `~/.local/state/backup-gmail/` is **not** encrypted. Keep it on an encrypted disk.
 
-## 9. Schedule the backups
+## 8. Schedule the backups
 
 Each script has a service and a timer: Gmail runs at 02:00 and Calendar at 02:30, each delayed by up to 15 minutes. With `Persistent=true`, a run missed while the machine was off starts at the next boot.
 
-The units are part of [encamp](https://github.com/1npo/encamp), in `configs/user/systemd/.config/systemd/user/`. On `globule`, after [step 8](#8-sign-in-and-run-the-first-backups):
+The units are part of [encamp](https://github.com/1npo/encamp), in `configs/user/systemd/.config/systemd/user/`. On `globule`, after [step 7](#7-sign-in-and-run-the-first-backups):
 
 ```sh
 encamp sync pull
@@ -403,7 +384,7 @@ Then:
 > [!IMPORTANT]
 > Neither script notifies you when it fails. Check the timers now and then.
 
-## 10. Check on them and restore
+## 9. Check on them and restore
 
 ```sh
 systemctl --user list-timers 'backup-g*'              # next and last run
@@ -434,14 +415,14 @@ With age, save the private key from Bitwarden to a file, add `--identity <file>`
 
 | Message | Cause and fix |
 |---|---|
-| `Google sign-in failed: invalid_grant` | The sign-in expired or was revoked. Run `auth` again. Changing your Google password revokes the Gmail sign-in. If it happens weekly, the project is an External app in **Testing**, not a Personal one ([step 3](#3-configure-the-oauth-app)). |
+| `Google sign-in failed: invalid_grant` | The sign-in expired or was revoked. Run `auth` again. Changing your Google password revokes the Gmail sign-in. If it happens weekly, the project is an External app in **Testing**, not a Personal one ([step 2](#2-create-the-project-and-oauth-client)). |
 | `client_user_mismatch` in the browser | Sign in with the account that created the project. |
-| `Gmail API error 403` saying the API is disabled or not used in the project | Enable the API ([step 2](#2-create-the-project-and-enable-the-apis)), wait a few minutes, and retry. |
+| `Gmail API error 403` saying the API is disabled or not used in the project | Enable the API ([step 3](#3-name-the-project-and-enable-the-apis)), wait a few minutes, and retry. |
 | `Gmail API failed 6 times` | Usually the rate limit. Run it again; progress is saved. |
-| `pass show <entry>` `timed out` or `failed` in the journal | `gpg-agent` is locked. See [step 9](#9-schedule-the-backups). |
+| `pass show <entry>` `timed out` or `failed` in the journal | `gpg-agent` is locked. See [step 8](#8-schedule-the-backups). |
 | `doesn't exist. Is the share mounted?` | Mount the NAS share, or create the destination directory. |
 | `rclone copyto` `failed` | Run `rclone lsd <remote>:` in your shell. If that fails, run `rclone config reconnect <remote>:`. If it works, the service is missing `RCLONE_PASSWORD_COMMAND`. |
-| `isn't the JSON file of an OAuth client` | `credentials` points at something else, or the client isn't a **Desktop app** ([step 4](#4-create-the-oauth-client)). |
+| `isn't the JSON file of an OAuth client` | `credentials` points at something else, or the client isn't a **Desktop app** ([step 2](#2-create-the-project-and-oauth-client)). |
 | `Another backup_gmail.py run is in progress` | Wait for it, for example the first run started by hand. |
 
 A calendar that Google refuses to share is listed in the archive's manifest, the rest are still backed up, and the run exits 1. If it's permanent, add it to `exclude`.
@@ -449,12 +430,13 @@ A calendar that Google refuses to share is listed in the archive's manifest, the
 ## Remove access
 
 - **One machine or both scripts:** remove the app at <https://myaccount.google.com/connections>, and delete the `refresh-token` entries from `pass`.
-- **A leaked client secret:** add a new secret to the client in the console, update the `pass` entry, then delete the old one.
+- **A leaked client secret:** gcloud can't do this. Add a new secret on the client's page under [Clients](https://console.cloud.google.com/auth/clients), replace the `pass` entry with the new JSON file, then delete the old secret. Do the same if you lose the secret. rclone uses this client too, so update it with `rclone config`.
 - **rclone:** remove the app at <https://myaccount.google.com/connections> or under [Dropbox's connected apps](https://www.dropbox.com/account/connected_apps), then run `rclone config delete <remote>`.
-- **Everything:** disable the timers, then delete the Google Cloud project.
+- **Everything:** disable the timers, then delete the Google Cloud project. Get its ID before you remove the `pass` entry.
 
   ```sh
   systemctl --user disable --now backup-gmail.timer backup-gcal.timer
+  gcloud projects delete "$(pass show gcp/backup-scripts.json | jq -r .installed.project_id)"
   ```
 
   Archives already on the NAS, Google Drive and Dropbox stay where they are.
