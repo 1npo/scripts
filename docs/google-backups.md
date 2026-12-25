@@ -17,7 +17,7 @@ Google, Dropbox and rclone details were checked against their documentation on 2
 - [Costs and limits](#costs-and-limits)
 - [1. Install the tools](#1-install-the-tools)
 - [2. Create the project and OAuth client](#2-create-the-project-and-oauth-client)
-- [3. Name the project and enable the APIs](#3-name-the-project-and-enable-the-apis)
+- [3. Rename the project and enable the APIs](#3-rename-the-project-and-enable-the-apis)
 - [4. Choose the encryption key](#4-choose-the-encryption-key)
 - [5. Set up the destinations](#5-set-up-the-destinations)
 - [6. Write the configs](#6-write-the-configs)
@@ -62,7 +62,7 @@ One project and one OAuth client serve both scripts and rclone. Each script stil
 This is the one Google step done in the console: [gcloud](https://cloud.google.com/sdk/gcloud) has no command that sets up **Personal** mode (Google's setup for an app that only you use) or creates a Desktop app client. Personal mode needs no domain, home page, privacy policy, publishing or verification, and its sign-ins don't expire after 7 days.
 
 1. Open <https://console.cloud.google.com/auth/overview/personal>, signed in **as the Google account you're backing up**. A Personal mode app accepts sign-ins only from the account that created it.
-2. Leave **Select Project** on **Create a new project**. It names the project `personal-mode-app`; [step 3](#3-name-the-project-and-enable-the-apis) renames it.
+2. Leave **Select Project** on **Create a new project**. It names the project `personal-mode-app`; [step 3](#3-rename-the-project-and-enable-the-apis) renames it.
 3. Set **Application type** to **Desktop app**, and finish.
 4. Choose **Download JSON** for the new client. The full secret is shown only once. If you aren't offered the download, create another **Desktop app** client under **Clients**.
 
@@ -78,16 +78,31 @@ pass show gcp/backup-scripts.json | cmp - ~/Downloads/client_secret_<id>.json &&
 
 Both scripts read this entry through their `credentials` setting. To use a plain file instead, set `credentials` to its path. Google deletes OAuth clients that go unused for six months, and emails you 30 days before.
 
-## 3. Name the project and enable the APIs
+## 3. Rename the project and enable the APIs
 
-[Install the gcloud CLI](https://cloud.google.com/sdk/docs/install), then run these in one shell. The project ID comes from the client file:
+[Install the gcloud CLI](https://cloud.google.com/sdk/docs/install), then run these in one shell.
 
-```sh
-gcloud auth login   # the same account as step 2
-project=$(pass show gcp/backup-scripts.json | jq -r .installed.project_id)
-gcloud projects update "$project" --name=personal-backups
-gcloud services enable gmail.googleapis.com calendar-json.googleapis.com drive.googleapis.com --project="$project"
-```
+1. Sign in with the same account as in step 2, and get the project ID from the client file:
+
+   ```sh
+   gcloud auth login
+   project=$(pass show gcp/backup-scripts.json | jq -r .installed.project_id)
+   ```
+
+2. Rename the project from `personal-mode-app` to `backups`, or any name you like:
+
+   ```sh
+   gcloud projects update "$project" --name=backups
+   gcloud projects describe "$project" --format="value(name)"   # backups
+   ```
+
+   Only the name changes. The project ID is permanent; Google generates it, and the ones seen so far don't contain `personal-mode-app`.
+
+3. Enable the APIs:
+
+   ```sh
+   gcloud services enable gmail.googleapis.com calendar-json.googleapis.com drive.googleapis.com --project="$project"
+   ```
 
 `drive.googleapis.com` is only for the Google Drive destination ([step 4](#google-drive)).
 
@@ -160,7 +175,7 @@ rclone also rewrites this file when it refreshes a token, so `encamp status` can
 > [!IMPORTANT]
 > A copy in the Google account you're backing up is lost along with that account. Keep the other destinations too.
 
-rclone needs your own OAuth client: its shared one is being retired during 2026. Use the one from [step 2](#2-create-the-project-and-oauth-client), with the Drive API enabled ([step 3](#3-name-the-project-and-enable-the-apis)). Because the app is in Personal mode, the copies go to the same Google account.
+rclone needs your own OAuth client: its shared one is being retired during 2026. Use the one from [step 2](#2-create-the-project-and-oauth-client), with the Drive API enabled ([step 3](#3-rename-the-project-and-enable-the-apis)). Because the app is in Personal mode, the copies go to the same Google account.
 
 1. Have the client file in `pass` ([step 2](#2-create-the-project-and-oauth-client)).
 
@@ -417,7 +432,7 @@ With age, save the private key from Bitwarden to a file, add `--identity <file>`
 |---|---|
 | `Google sign-in failed: invalid_grant` | The sign-in expired or was revoked. Run `auth` again. Changing your Google password revokes the Gmail sign-in. If it happens weekly, the project is an External app in **Testing**, not a Personal one ([step 2](#2-create-the-project-and-oauth-client)). |
 | `client_user_mismatch` in the browser | Sign in with the account that created the project. |
-| `Gmail API error 403` saying the API is disabled or not used in the project | Enable the API ([step 3](#3-name-the-project-and-enable-the-apis)), wait a few minutes, and retry. |
+| `Gmail API error 403` saying the API is disabled or not used in the project | Enable the API ([step 3](#3-rename-the-project-and-enable-the-apis)), wait a few minutes, and retry. |
 | `Gmail API failed 6 times` | Usually the rate limit. Run it again; progress is saved. |
 | `pass show <entry>` `timed out` or `failed` in the journal | `gpg-agent` is locked. See [step 8](#8-schedule-the-backups). |
 | `doesn't exist. Is the share mounted?` | Mount the NAS share, or create the destination directory. |
