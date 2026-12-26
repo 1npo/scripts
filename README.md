@@ -6,8 +6,8 @@ A collection of various useful scripts
 
 | Script | Description |
 |---|---|
-| [`backup_gcal.py`](scripts/backup_gcal.py) | Backs up all your Google Calendars to encrypted archives, uploaded to local, rclone or rsync destinations. |
-| [`backup_gmail.py`](scripts/backup_gmail.py) | Backs up a whole Gmail account to encrypted archives, uploaded to local, rclone or rsync destinations. |
+| [`backup_gcal.py`](scripts/backup_gcal.py) | Makes encrypted, incremental backups of all your Google Calendars to [restic](https://restic.net) repositories in local, rclone or SFTP destinations. |
+| [`backup_gmail.py`](scripts/backup_gmail.py) | Makes encrypted, incremental backups of a whole Gmail account to [restic](https://restic.net) repositories in local, rclone or SFTP destinations. |
 | [`backup_nas.py`](scripts/backup_nas.py) | Makes encrypted, incremental backups of a NAS share to one or more [restic](https://restic.net) repositories. |
 | [`backup_pass.py`](scripts/backup_pass.py) | Backs up each machine's [pass](https://www.passwordstore.org) store, decrypted, to your Bitwarden vault, and restores it (needs Bitwarden Premium). |
 | [`backup_youtube.py`](scripts/backup_youtube.py) | Downloads the public videos in your YouTube playlists, one folder per playlist. |
@@ -37,7 +37,7 @@ git clone https://github.com/1npo/scripts.git
 cd scripts
 ```
 
-Some scripts also call other programs, such as age or gpg, restic, ffmpeg or OpenVPN.
+Some scripts also call other programs, such as restic, rclone, gpg, ffmpeg or OpenVPN.
 
 ## License
 

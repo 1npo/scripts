@@ -3,15 +3,16 @@
 # requires-python = ">=3.11"
 # dependencies = []
 # ///
-"""Encrypted backups of a whole Gmail account, uploaded to rclone/rsync/local destinations.
+"""Encrypted, incremental backups of a whole Gmail account to restic repositories.
 
 Test: tests/python/test_backup_gmail.py
 Run:  uv run tests/python/test_backup_gmail.py   (from the repo root)
 
     auth            Sign in to Google once and store the refresh token
-    run             Download new mail, build an encrypted archive, upload it everywhere
+    run             Download new mail, then update the backup in every destination
     folders         Show which Gmail folders would be backed up, in what order
-    restore         Decrypt and unpack an archive into a folder of .mbox files
+    restore         Restore the .mbox files from one destination
+    restic          Run any restic command against one destination, credentials loaded
     example-config  Print a commented example config
 
 How it works
@@ -27,19 +28,22 @@ How it works
 2. The mbox files are kept between runs, and each run downloads only mail that isn't
    stored yet. Mail you delete from Gmail stays in the backup. (The staging folder is
    not encrypted: keep it on an encrypted disk.)
-3. When there's new mail (or with `run --force`), the mbox files are streamed into a
-   .tar.gz and encrypted with age or gpg. No unencrypted archive is ever written.
-4. The archive is uploaded to every destination: a local folder (such as a mounted
-   share), an rclone remote (Google Drive, Dropbox, S3, SFTP, and so on), or an
-   rsync target. Old archives are pruned (`keep_last`) on local and rclone destinations.
+3. Every destination holds one [restic](https://restic.net) repository: a single,
+   encrypted, deduplicated copy of the mbox files. restic splits files into chunks and
+   uploads only the chunks the repository doesn't have, so a run costs about as much
+   traffic as the new mail, not the whole mailbox. Each destination keeps only the
+   latest snapshot (`keep_last = 1`).
+4. A destination is a local folder (such as a mounted share), an rclone remote (Google
+   Drive, Dropbox, S3, and so on) or an SFTP path. A missing repository is created on
+   the first run.
 
-Requirements: Python 3.11+, age or gpg, and rclone and/or rsync if you use them.
+Requirements: Python 3.11+, restic 0.17+, and rclone or ssh if you use them.
 `pass` is needed only if the config uses "pass:<entry>" strings. Those are replaced at
 runtime with the first line of `pass show <entry>` (the whole entry for `credentials`),
 so the config holds no secrets.
 
 Config:  ~/.config/backup-gmail/config.toml  (`example-config` prints one)
-State:   ~/.local/state/backup-gmail/        (mbox files, state.json, archives)
+State:   ~/.local/state/backup-gmail/        (mbox files, state.json)
 
 
 SETUP
@@ -56,11 +60,11 @@ SETUP
        gcloud services enable gmail.googleapis.com --project="$project"
    One project and client serve both backup_gmail.py and backup_gcal.py.
    Full guide: docs/google-backups.md in 1npo/scripts.
-2. Create an encryption key and keep the private half OFF this machine:
-       age-keygen -o gmail-backup.key     # prints the public key (age1...)
-   Put the public key in `[encryption] recipients`. Anyone with the private key
-   can read the archives, and without it they can never be read. For gpg, use the
-   key id of a public key in your keyring instead, or set a `passphrase`.
+2. Install restic 0.17+ (Debian 13: `apt install restic`) and create the password that
+   encrypts the repositories:
+       pass generate --no-symbols backup-gmail/restic-password 40
+   Keep a copy of it somewhere off this machine: without it the backups can never be
+   decrypted.
 3. Write the config, then:
        backup_gmail.py auth               # opens a browser; run once
        backup_gmail.py folders
@@ -73,10 +77,9 @@ SETUP
    A big mailbox takes a while to copy the first time: the script stays within
    Google's quota, about 90 messages a minute (40,000 take over 7 hours). If Google
    still limits the requests, it waits and retries. If a run fails, it saves its progress
-   and exits 1; rerun it (or let the timer) to resume. No archive is made until
+   and exits 1; rerun it (or let the timer) to resume. Nothing is uploaded until
    every folder is complete.
-4. Schedule `backup_gmail.py run` daily with a systemd user timer. For gpg
-   destinations that prompt for a passphrase, use a recipient key instead.
+4. Schedule `backup_gmail.py run` daily with a systemd user timer.
 
 Moving from an app password: after the first `auth`, delete `user`, `password` and `host`
 from the config, add the new keys (`example-config` shows them), and revoke the old
@@ -87,11 +90,14 @@ nothing else uses it.
 
 RESTORE AND IMPORT
 ------------------
-Decrypt and unpack (age: pass the private key; gpg: the agent asks for it):
+Restore from any destination, by its name in the config:
 
-    backup_gmail.py restore gmail-20260101-030000.tar.gz.age ./gmail --identity gmail-backup.key
+    backup_gmail.py restore nas ./gmail
 
-That gives one .mbox file per folder, plus manifest.json. Import them into a client:
+From a machine without the config, run restic itself with the password, for example
+`restic -r rclone:gdrive:Backups/gmail restore latest --target ./gmail`.
+
+That gives one .mbox file per folder. Import them into a client:
 
   - Thunderbird: install the ImportExportTools NG add-on, right-click Local Folders >
     "Import mbox file". Or copy the files, without the .mbox extension, into the
@@ -107,12 +113,10 @@ That gives one .mbox file per folder, plus manifest.json. Import them into a cli
 
 import argparse
 import base64
-import datetime as dt
 import fcntl
 import hashlib
 import http.client
 import http.server
-import io
 import json
 import logging
 import os
@@ -121,8 +125,6 @@ import secrets as pysecrets
 import shutil
 import subprocess
 import sys
-import tarfile
-import tempfile
 import time
 import tomllib
 import typing as t
@@ -160,6 +162,8 @@ LIST_PAGE_SIZE = 500  # message ids per list request (the API maximum)
 STATE_SAVE_EVERY = 200  # messages between saves of state.json
 PROGRESS_LOG_SECONDS = 60
 STATE_VERSION = 2
+SNAPSHOT_TAG = "backup-gmail"  # also the snapshots' host name
+RESTIC_EXIT_NO_REPO = 10  # restic 0.17+: "repository does not exist"
 # System labels by API id: (name shown, sort rank). Anything not here is a user label,
 # except the ones in IGNORED_LABELS, which are views of other folders.
 SYSTEM_LABELS = {"INBOX": ("INBOX", 0), "SENT": ("Sent Mail", 1), "DRAFT": ("Drafts", 2)}
@@ -179,23 +183,11 @@ include_spam_trash = false
 exclude = []
 pass_timeout_seconds = 30
 
-[encryption]
-method = "age"                  # or "gpg"
-# age: public keys (age1...). gpg: key ids or email addresses in your keyring.
-recipients = ["age1replacewithyourpublickey"]
-# age only: a file of public keys, one per line.
-# recipients_file = "~/.config/backup-gmail/recipients.txt"
-# gpg only, instead of recipients: symmetric encryption with a passphrase.
-# passphrase = "pass:backup-gmail/archive-passphrase"
+[restic]
+password = "pass:backup-gmail/restic-password"
+keep_last = 1                   # snapshots kept per destination (0 = never remove any)
 
-[archive]
-prefix = "gmail"                # files are named gmail-YYYYMMDD-HHMMSS.tar.gz.age
-compress_level = 6
-keep_last = 3                   # archives kept per destination (0 = never prune)
-keep_local = false              # keep the encrypted archive in the state folder too
-skip_if_unchanged = true        # no new mail since the last upload: don't make another
-
-# One block per destination, uploaded to in this order.
+# One block per destination, updated in this order.
 [[destinations]]
 name = "nas"
 type = "local"
@@ -206,13 +198,11 @@ path = "/mnt/net/nas/backups/gmail"   # must already exist (so an unmounted shar
 name = "gdrive"
 type = "rclone"
 remote = "gdrive:Backups/gmail"       # any `rclone listremotes` entry plus a path
-# rclone_args = ["--drive-chunk-size", "64M"]
 
 # [[destinations]]
 # name = "box"
-# type = "rsync"
-# target = "user@host:/backups/gmail/"
-# rsync_args = ["-e", "ssh -i ~/.ssh/id_backup"]   # rsync can't prune old archives
+# type = "sftp"
+# target = "user@host:/backups/gmail"   # ssh must log in without asking for a password
 """
 
 
@@ -226,12 +216,19 @@ class BackupError(Exception):
 
 
 def run_cmd(
-    args: list[str], timeout: float | None = None, check: bool = False, stdin: str | None = None
+    args: list[str],
+    timeout: float | None = None,
+    check: bool = False,
+    stdin: str | None = None,
+    env: dict[str, str] | None = None,
+    cwd: Path | None = None,
 ) -> subprocess.CompletedProcess:
-    """Run a command and capture its output. Short external calls go through here."""
+    """Run a command and capture its output. External calls go through here."""
     logger.debug("Running: %s", " ".join(args))
     try:
-        proc = subprocess.run(args, capture_output=True, text=True, timeout=timeout, input=stdin)
+        proc = subprocess.run(
+            args, capture_output=True, text=True, timeout=timeout, input=stdin, env=env, cwd=cwd
+        )
     except FileNotFoundError:
         raise BackupError(f"`{args[0]}` is not installed") from None
     if check and proc.returncode != 0:
@@ -289,10 +286,16 @@ class Secrets:
 @dataclass
 class Destination:
     name: str
-    type: str  # local | rclone | rsync
-    location: str  # path, rclone remote, or rsync target
-    extra_args: list[str] = field(default_factory=list)
+    type: str  # local | rclone | sftp
+    location: str  # path, rclone remote, or SFTP target
     require_mount: bool = False
+
+    @property
+    def repository(self) -> str:
+        """The restic repository string."""
+        if self.type == "local":
+            return str(Path(self.location).expanduser().resolve())
+        return f"{self.type}:{self.location}"
 
 
 @dataclass
@@ -302,20 +305,9 @@ class Config:
     include_spam_trash: bool
     exclude: set[str]
     pass_timeout: float
-    method: str  # age | gpg
-    recipients: list[str]
-    recipients_file: Path | None
-    passphrase: str | None  # may be a pass: reference
-    prefix: str
-    compress_level: int
+    password: str  # of the restic repositories; may be a pass: reference
     keep_last: int
-    keep_local: bool
-    skip_if_unchanged: bool
     destinations: list[Destination] = field(default_factory=list)
-
-    @property
-    def extension(self) -> str:
-        return f"tar.gz.{self.method}"
 
 
 def load_config(path: Path) -> Config:
@@ -325,16 +317,11 @@ def load_config(path: Path) -> Config:
         raw = tomllib.load(f)
     try:
         gmail = raw["gmail"]
-        enc = raw["encryption"]
-        archive = raw.get("archive", {})
+        restic = raw["restic"]
         destinations = []
         for d in raw["destinations"]:
             kind = d["type"]
-            key, extra_key = {
-                "local": ("path", None),
-                "rclone": ("remote", "rclone_args"),
-                "rsync": ("target", "rsync_args"),
-            }.get(kind, (None, None))
+            key = {"local": "path", "rclone": "remote", "sftp": "target"}.get(kind)
             if key is None:
                 raise BackupError(f"Destination '{d['name']}': unknown type '{kind}'")
             destinations.append(
@@ -342,7 +329,6 @@ def load_config(path: Path) -> Config:
                     name=d["name"],
                     type=kind,
                     location=d[key],
-                    extra_args=list(d.get(extra_key, [])) if extra_key else [],
                     require_mount=bool(d.get("require_mount", False)),
                 )
             )
@@ -352,31 +338,12 @@ def load_config(path: Path) -> Config:
             include_spam_trash=bool(gmail.get("include_spam_trash", False)),
             exclude=set(gmail.get("exclude", [])),
             pass_timeout=float(gmail.get("pass_timeout_seconds", 30)),
-            method=enc["method"],
-            recipients=list(enc.get("recipients", [])),
-            recipients_file=Path(enc["recipients_file"]).expanduser()
-            if enc.get("recipients_file")
-            else None,
-            passphrase=enc.get("passphrase"),
-            prefix=archive.get("prefix", "gmail"),
-            compress_level=int(archive.get("compress_level", 6)),
-            keep_last=int(archive.get("keep_last", 3)),
-            keep_local=bool(archive.get("keep_local", False)),
-            skip_if_unchanged=bool(archive.get("skip_if_unchanged", True)),
+            password=restic["password"],
+            keep_last=int(restic.get("keep_last", 1)),
             destinations=destinations,
         )
     except KeyError as e:
         raise BackupError(f"Config {path} is missing required key {e}") from None
-    if config.method not in ("age", "gpg"):
-        raise BackupError("[encryption] method must be 'age' or 'gpg'")
-    if not (config.recipients or config.recipients_file or config.passphrase):
-        raise BackupError("[encryption] needs recipients (or a passphrase, for gpg)")
-    if config.passphrase and config.method != "gpg":
-        raise BackupError("[encryption] passphrase only works with method = 'gpg'")
-    if config.recipients_file and config.method != "age":
-        raise BackupError("[encryption] recipients_file only works with method = 'age'")
-    if not re.fullmatch(r"[\w.-]+", config.prefix):
-        raise BackupError("[archive] prefix may contain only letters, digits, '_', '.', '-'")
     if not config.destinations:
         raise BackupError(f"Config {path} has no [[destinations]]")
     names = [d.name for d in config.destinations]
@@ -391,17 +358,16 @@ def load_config(path: Path) -> Config:
 
 
 class State:
-    """JSON file recording what has been downloaded and whether it has been archived.
+    """JSON file recording what has been downloaded.
 
     folders: {folder name: {"count"}}
     seen:    Gmail message ids already stored in some mbox file
-    dirty:   mail has arrived since the last archive was uploaded everywhere
     """
 
     def __init__(self, path: Path):
         self.path = path
         self.data: dict[str, t.Any] = {
-            "version": STATE_VERSION, "folders": {}, "seen": [], "dirty": False,
+            "version": STATE_VERSION, "folders": {}, "seen": [],
         }  # fmt: skip
         if path.exists():
             self.data = {"version": 1, **json.loads(path.read_text())}  # v1 had no version key
@@ -764,7 +730,6 @@ def sync_mailbox(
                     fstate["count"] += 1
                     stats.new += 1
                     stats.per_folder[folder.display] += 1
-                    state.data["dirty"] = True
                     since_save += 1
                 if since_save >= STATE_SAVE_EVERY:
                     _checkpoint(out, state)
@@ -795,194 +760,89 @@ def list_folders(api: t.Any, config: Config) -> list[Folder]:
 
 
 # --------------------------------------------------------------------------------------
-# Archive and encryption
+# restic
 # --------------------------------------------------------------------------------------
 
 
-def encrypt_command(config: Config, passphrase_fd: int | None) -> list[str]:
-    """The command that reads a tarball on stdin and writes ciphertext to stdout."""
-    if config.method == "age":
-        args = ["age", "--encrypt"]
-        for r in config.recipients:
-            args += ["-r", r]
-        if config.recipients_file:
-            args += ["-R", str(config.recipients_file)]
-        return args
-    args = ["gpg", "--batch", "--yes", "--quiet", "--compress-algo", "none"]
-    if config.passphrase:
-        assert passphrase_fd is not None
-        return args + [
-            "--symmetric", "--cipher-algo", "AES256",
-            "--pinentry-mode", "loopback", "--passphrase-fd", str(passphrase_fd),
-        ]  # fmt: skip
-    for r in config.recipients:
-        args += ["--recipient", r]
-    # Recipients are named in the config on purpose, so there's no one to prompt about trust.
-    return args + ["--trust-model", "always", "--encrypt"]
+class Restic:
+    """restic commands against one destination's repository."""
 
+    def __init__(self, dest: Destination, password: str):
+        self.dest = dest
+        self.env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in ("RESTIC_PASSWORD_FILE", "RESTIC_PASSWORD_COMMAND", "RESTIC_REPOSITORY_FILE")
+        }
+        self.env |= {"RESTIC_REPOSITORY": dest.repository, "RESTIC_PASSWORD": password}
 
-def build_archive(config: Config, secrets: Secrets, mail_dir: Path, out_path: Path) -> None:
-    """Stream mail_dir into an encrypted .tar.gz at out_path (written via a .part file)."""
-    if shutil.which(config.method) is None:
-        raise BackupError(f"`{config.method}` is not installed")
-    files = sorted(mail_dir.glob("*.mbox"))
-    if not files:
-        raise BackupError(f"No mail to archive in {mail_dir}")
-    stem = out_path.name.removesuffix("." + config.extension)
-    manifest = {
-        "created": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
-        "format": "mboxrd, one file per Gmail folder",
-        "files": {f.name: f.stat().st_size for f in files},
-    }
+    def args(self, *args: str) -> list[str]:
+        cmd = ["restic"]
+        if self.dest.type == "sftp":
+            # Never let ssh fall back to an interactive password prompt.
+            cmd += ["-o", "sftp.args=-oBatchMode=yes"]
+        return cmd + list(args)
 
-    pass_r = pass_w = None
-    passphrase_fd = None
-    if config.passphrase:
-        pass_r, pass_w = os.pipe()
-        os.write(pass_w, secrets.resolve(config.passphrase).encode())
-        os.close(pass_w)
-        passphrase_fd = pass_r
-    part = out_path.with_name(out_path.name + ".part")
-    try:
-        with open(part, "wb") as out, tempfile.TemporaryFile("w+") as err:
-            proc = subprocess.Popen(
-                encrypt_command(config, passphrase_fd),
-                stdin=subprocess.PIPE, stdout=out, stderr=err,
-                pass_fds=() if passphrase_fd is None else (passphrase_fd,),
-            )  # fmt: skip
-            assert proc.stdin is not None
-            try:
-                with tarfile.open(
-                    fileobj=proc.stdin, mode="w|gz", compresslevel=config.compress_level
-                ) as tar:
-                    data = (json.dumps(manifest, indent=2) + "\n").encode()
-                    info = tarfile.TarInfo(f"{stem}/manifest.json")
-                    info.size, info.mtime = len(data), int(time.time())
-                    tar.addfile(info, io.BytesIO(data))
-                    for f in files:
-                        tar.add(f, arcname=f"{stem}/{f.name}")
-                proc.stdin.close()
-            except BrokenPipeError:
-                pass  # the encryptor died; its exit code and stderr say why
-            code = proc.wait()
-            err.seek(0)
-            if code != 0:
-                raise BackupError(f"`{config.method}` failed ({code}): {err.read().strip()}")
-        if part.stat().st_size == 0:
-            raise BackupError("Encryption produced an empty file")
-        part.replace(out_path)
-    except BaseException:
-        part.unlink(missing_ok=True)
-        raise
-    finally:
-        if pass_r is not None:
-            os.close(pass_r)
+    def run(self, *args: str, cwd: Path | None = None) -> subprocess.CompletedProcess:
+        proc = run_cmd(self.args(*args), env=self.env, cwd=cwd)
+        if proc.returncode != 0:
+            raise BackupError(f"restic {args[0]} failed: {proc.stderr.strip()}")
+        return proc
 
-
-def restore_archive(archive: Path, dest: Path, identity: Path | None) -> list[str]:
-    """Decrypt and unpack an archive. Returns the names of the extracted files."""
-    if archive.name.endswith(".age"):
-        args = ["age", "--decrypt"] + (["-i", str(identity)] if identity else [])
-        args.append(str(archive))
-    elif archive.name.endswith(".gpg"):
-        args = ["gpg", "--decrypt", "--quiet", str(archive)]
-    else:
-        raise BackupError("Archive name must end in .age or .gpg")
-    if shutil.which(args[0]) is None:
-        raise BackupError(f"`{args[0]}` is not installed")
-    dest.mkdir(parents=True, exist_ok=True)
-    names = []
-    with tempfile.TemporaryFile("w+") as err:
-        proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=err)
-        assert proc.stdout is not None
-        try:
-            with tarfile.open(fileobj=proc.stdout, mode="r|gz") as tar:
-                for member in tar:
-                    if not member.isfile():
-                        continue
-                    # Drop the dated top folder so files land directly in dest.
-                    member.name = member.name.split("/", 1)[-1]
-                    tar.extract(member, dest, filter="data")
-                    names.append(member.name)
-        except tarfile.TarError as e:
-            proc.kill()
-            proc.wait()
-            err.seek(0)
-            raise BackupError(f"Couldn't unpack the archive ({e}). {err.read().strip()}") from e
-        finally:
-            proc.stdout.close()
-        code = proc.wait()
-        err.seek(0)
-        if code != 0:
-            raise BackupError(f"`{args[0]}` failed ({code}): {err.read().strip()}")
-    return names
-
-
-# --------------------------------------------------------------------------------------
-# Upload and retention
-# --------------------------------------------------------------------------------------
-
-
-def rclone_join(remote: str, name: str) -> str:
-    return remote + name if remote.endswith(("/", ":")) else f"{remote}/{name}"
-
-
-def archive_regex(config: Config) -> re.Pattern:
-    return re.compile(rf"{re.escape(config.prefix)}-\d{{8}}-\d{{6}}\.{re.escape(config.extension)}")
-
-
-def old_archives(names: t.Iterable[str], config: Config, keep: int) -> list[str]:
-    """Archive names to delete: all but the newest `keep` (the names sort by date)."""
-    pattern = archive_regex(config)
-    ours = sorted(n for n in names if pattern.fullmatch(n))
-    return ours[:-keep] if keep > 0 and len(ours) > keep else []
-
-
-def upload(dest: Destination, archive: Path, config: Config) -> None:
-    if dest.type == "local":
-        path = Path(dest.location).expanduser()
+    def check_folder(self) -> None:
+        """A local destination must exist, so an unmounted share is never written into."""
+        if self.dest.type != "local":
+            return
+        path = Path(self.dest.repository)
         if not path.is_dir():
             raise BackupError(f"{path} doesn't exist. Is the share mounted?")
-        if dest.require_mount and not path.is_mount() and not any(
+        if self.dest.require_mount and not path.is_mount() and not any(
             p.is_mount() for p in path.parents if p != Path("/")
         ):
             raise BackupError(f"{path} isn't on a mounted filesystem")
-        part = path / f".{archive.name}.part"
-        try:
-            shutil.copyfile(archive, part)
-            if part.stat().st_size != archive.stat().st_size:
-                raise BackupError(f"Copy to {path} is the wrong size")
-            part.replace(path / archive.name)
-        except OSError as e:
-            raise BackupError(f"Copy to {path} failed: {e}") from e
-        finally:
-            part.unlink(missing_ok=True)
-        names = [p.name for p in path.iterdir()]
-        for name in old_archives(names, config, config.keep_last):
-            logger.info("%s: pruning %s", dest.name, name)
-            (path / name).unlink()
-    elif dest.type == "rclone":
-        target = rclone_join(dest.location, archive.name)
-        run_cmd(["rclone", "copyto", str(archive), target, *dest.extra_args], check=True)
-        proc = run_cmd(["rclone", "lsf", "--files-only", dest.location, *dest.extra_args], check=True)
-        for name in old_archives(proc.stdout.splitlines(), config, config.keep_last):
-            logger.info("%s: pruning %s", dest.name, name)
-            run_cmd(["rclone", "deletefile", rclone_join(dest.location, name)], check=True)
-    else:
-        target = dest.location if dest.location.endswith("/") else dest.location + "/"
-        run_cmd(
-            ["rsync", "-t", "--partial", "--chmod=F600", *dest.extra_args, str(archive), target],
-            check=True,
-        )
-        if config.keep_last:
-            logger.info("%s: rsync can't prune old archives; remove them by hand", dest.name)
+
+    def init_if_missing(self) -> None:
+        proc = run_cmd(self.args("cat", "config"), env=self.env)
+        if proc.returncode == RESTIC_EXIT_NO_REPO:
+            logger.info("%s: creating the repository", self.dest.name)
+            self.run("init")
+        elif proc.returncode != 0:
+            raise BackupError(f"Couldn't open the repository: {proc.stderr.strip()}")
+
+    def update(self, mail_dir: Path, keep_last: int) -> None:
+        """Upload what has changed in mail_dir, then drop older snapshots."""
+        self.check_folder()
+        self.init_if_missing()
+        self.run("unlock")  # removes only stale locks, such as a killed run's
+        # "." from inside mail_dir, so that a restore gives the files without their path.
+        proc = self.run(
+            "backup", "--skip-if-unchanged", "--tag", SNAPSHOT_TAG, "--host", SNAPSHOT_TAG, ".",
+            cwd=mail_dir,
+        )  # fmt: skip
+        for line in proc.stdout.splitlines():
+            if line.startswith(("Added to the repository", "snapshot ", "skipped ")):
+                logger.info("%s: %s", self.dest.name, line)
+        if keep_last:
+            self.run(
+                "forget", "--tag", SNAPSHOT_TAG, "--group-by", "host",
+                "--keep-last", str(keep_last), "--prune",
+            )  # fmt: skip
 
 
 def check_tools(config: Config) -> None:
-    needed = {config.method} | {d.type for d in config.destinations if d.type != "local"}
+    needed = {"restic"}
+    needed |= {{"rclone": "rclone", "sftp": "ssh"}[d.type] for d in config.destinations if d.type != "local"}
     missing = sorted(tool for tool in needed if shutil.which(tool) is None)
     if missing:
         raise BackupError(f"Not installed: {', '.join(missing)}")
+
+
+def find_destination(config: Config, name: str) -> Destination:
+    for dest in config.destinations:
+        if dest.name == name:
+            return dest
+    names = ", ".join(d.name for d in config.destinations)
+    raise BackupError(f"No destination named '{name}'. The config has: {names}")
 
 
 # --------------------------------------------------------------------------------------
@@ -1034,56 +894,54 @@ def cmd_folders(config: Config, secrets: Secrets) -> int:
 
 def cmd_run(config: Config, state: State, secrets: Secrets, state_dir: Path, args) -> int:
     check_tools(config)
+    # Read now, so that a long download doesn't end at a locked gpg-agent.
+    password = secrets.resolve(config.password)
     api = connect(config, secrets)
     folders = list_folders(api, config)
-    stats = sync_mailbox(api, folders, state, state_dir / "mail", dry_run=args.dry_run)
+    mail_dir = state_dir / "mail"
+    stats = sync_mailbox(api, folders, state, mail_dir, dry_run=args.dry_run)
     for name, n in stats.per_folder.items():
         if n:
             logger.info("  %-40s %d new", name, n)
     logger.info("%d new message(s), %d already stored in another folder", stats.new, stats.duplicates)
     if args.dry_run:
         return 0
+    if not any(mail_dir.glob("*.mbox")):
+        raise BackupError(f"No mail to back up in {mail_dir}")
 
-    if not (state.data["dirty"] or args.force):
-        if config.skip_if_unchanged:
-            logger.info("No new mail since the last upload; nothing to do")
-            return 0
-    stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
-    archive = state_dir / "archives" / f"{config.prefix}-{stamp}.{config.extension}"
-    archive.parent.mkdir(parents=True, exist_ok=True)
-    logger.info("Building %s", archive.name)
-    build_archive(config, secrets, state_dir / "mail", archive)
-    logger.info("Archive is %.1f MB", archive.stat().st_size / 1e6)
-
+    # Every destination is updated on every run: restic uploads nothing when nothing
+    # changed, and one that failed last time catches up.
     failures = []
     for dest in config.destinations:
         try:
-            logger.info("Uploading to %s (%s)", dest.name, dest.type)
-            upload(dest, archive, config)
+            logger.info("Updating %s (%s)", dest.name, dest.type)
+            Restic(dest, password).update(mail_dir, config.keep_last)
         except BackupError as e:
             logger.error("%s: %s", dest.name, e)
             failures.append(dest.name)
     if failures:
-        logger.error("Upload failed for: %s. Rerun to retry.", ", ".join(failures))
-        archive.unlink(missing_ok=True)  # rebuilt next run, since dirty stays set
+        logger.error("Backup failed for: %s. Rerun to retry.", ", ".join(failures))
         return 1
-    state.data["dirty"] = False
-    state.data["last_archive"] = archive.name
-    state.save()
-    if not config.keep_local:
-        archive.unlink(missing_ok=True)
     logger.info("Done")
     return 0
 
 
-def cmd_restore(archive: Path, dest: Path, identity: Path | None) -> int:
-    names = restore_archive(archive, dest, identity)
-    logger.info("Restored %d file(s) to %s", len(names), dest)
+def cmd_restore(config: Config, secrets: Secrets, name: str, target: Path) -> int:
+    restic = Restic(find_destination(config, name), secrets.resolve(config.password))
+    restic.check_folder()
+    restic.run("restore", "latest", "--tag", SNAPSHOT_TAG, "--target", str(target))
+    logger.info("Restored the mbox files to %s", target)
     return 0
 
 
+def cmd_restic(config: Config, secrets: Secrets, name: str, restic_args: list[str]) -> int:
+    restic = Restic(find_destination(config, name), secrets.resolve(config.password))
+    restic.check_folder()
+    return subprocess.run(restic.args(*restic_args), env=restic.env).returncode
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Encrypted Gmail backups to rclone/rsync/local.")
+    parser = argparse.ArgumentParser(description="Encrypted, incremental Gmail backups with restic.")
     parser.add_argument("-c", "--config", type=Path, default=DEFAULT_CONFIG_PATH, help="config file")
     parser.add_argument("--state-dir", type=Path, default=DEFAULT_STATE_DIR, help="state directory")
     parser.add_argument("-v", "--verbose", action="store_true", help="log every command")
@@ -1091,14 +949,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
     auth = sub.add_parser("auth", help="sign in to Google and store the refresh token")
     auth.add_argument("--port", type=int, default=0, help="local port for the sign-in (default: any)")
-    run = sub.add_parser("run", help="download new mail, archive, encrypt, upload")
+    run = sub.add_parser("run", help="download new mail and update every destination")
     run.add_argument("--dry-run", action="store_true", help="count new mail and write nothing")
-    run.add_argument("--force", action="store_true", help="archive and upload even if nothing is new")
     sub.add_parser("folders", help="show the folders that would be backed up")
-    restore = sub.add_parser("restore", help="decrypt and unpack an archive")
-    restore.add_argument("archive", type=Path)
-    restore.add_argument("dest", type=Path, help="folder to unpack into")
-    restore.add_argument("--identity", type=Path, help="age private key file")
+    restore = sub.add_parser("restore", help="restore the mbox files from one destination")
+    restore.add_argument("name", help="destination name from the config")
+    restore.add_argument("dest", type=Path, help="folder to restore into")
+    restic = sub.add_parser("restic", help="run a restic command against one destination")
+    restic.add_argument("name", help="destination name from the config")
+    restic.add_argument("restic_args", nargs=argparse.REMAINDER, help="for example: snapshots")
     sub.add_parser("example-config", help="print an example config")
     return parser.parse_args(argv)
 
@@ -1115,14 +974,17 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     try:
-        if args.command == "restore":
-            return cmd_restore(args.archive, args.dest, args.identity)
         config = load_config(args.config)
         secrets = Secrets(config.pass_timeout)
         if args.command == "auth":
             return cmd_auth(config, secrets, args.port)
         if args.command == "folders":
             return cmd_folders(config, secrets)
+        if args.command == "restore":
+            os.umask(0o077)
+            return cmd_restore(config, secrets, args.name, args.dest)
+        if args.command == "restic":
+            return cmd_restic(config, secrets, args.name, args.restic_args)
 
         os.umask(0o077)  # mail and archives are private
         args.state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)

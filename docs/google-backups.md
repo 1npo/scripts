@@ -4,7 +4,7 @@ This guide takes you from no Google Cloud project to [`backup_gmail.py`](../scri
 
 - a Google Cloud project with the APIs enabled and an OAuth app in **Personal** mode
 - a read-only sign-in for each script, with every secret in `pass`
-- encrypted archives on the NAS, Google Drive and Dropbox
+- encrypted, incremental backups on the NAS, Google Drive and Dropbox, in [restic](https://restic.net) repositories
 - an [rclone](https://rclone.org/) config, encrypted, with a remote for each cloud store
 - a systemd timer for each script
 
@@ -18,7 +18,7 @@ Google, Dropbox and rclone details were checked against their documentation on 2
 - [1. Install the tools](#1-install-the-tools)
 - [2. Create the project and OAuth client](#2-create-the-project-and-oauth-client)
 - [3. Rename the project and enable the APIs](#3-rename-the-project-and-enable-the-apis)
-- [4. Choose the encryption key](#4-choose-the-encryption-key)
+- [4. Create the encryption passwords](#4-create-the-encryption-passwords)
 - [5. Set up the destinations](#5-set-up-the-destinations)
 - [6. Write the configs](#6-write-the-configs)
 - [7. Sign in and run the first backups](#7-sign-in-and-run-the-first-backups)
@@ -44,7 +44,7 @@ Run these on the machine that runs the backups (`globule`).
 1. Install the packages, plus [uv](https://docs.astral.sh/uv/) if it's missing:
 
    ```sh
-   sudo apt install gnupg jq pass rclone
+   sudo apt install gnupg jq pass rclone restic
    ```
 
 2. Check that the scripts run. Each command prints a commented config:
@@ -107,24 +107,23 @@ The Gmail and Calendar scripts read this entry through their `credentials` setti
 
 `drive.googleapis.com` is only for the Google Drive destination ([step 4](#google-drive)).
 
-## 4. Choose the encryption key
+## 4. Create the encryption passwords
 
-Your archives hold your mail and calendars, and they sit on the NAS, Google Drive and Dropbox. The scripts encrypt each one before uploading it, so that access to those places doesn't expose them. There's no unencrypted option.
+Your backups hold your mail and calendars, and they sit on the NAS, Google Drive and Dropbox. The scripts encrypt everything before uploading it, so that access to those places doesn't expose it. There's no unencrypted option.
 
-Use the GnuPG key you already have for `pass`. Get its fingerprint, for [step 6](#6-write-the-configs):
+restic encrypts each repository with a password. Create one for each script in `pass`:
 
 ```sh
-encamp secrets status    # the "GnuPG key" line
+pass generate --no-symbols backup-gmail/restic-password 40
+pass generate --no-symbols backup-gcal/restic-password 40
 ```
 
-Without this key the archives can't be read, so keep its [offline backup](https://github.com/1npo/encamp/blob/main/docs/guides/secrets.md#more-hosts-a-new-machine-or-a-lost-key) current.
-
-> [!TIP]
-> `globule` can decrypt the archives with this key. To prevent that, use [age](https://age-encryption.org/) instead (`sudo apt install age`): run `age-keygen` on another machine, save its output in Bitwarden only, and put the `age1...` public key in `recipients` with `method = "age"`.
+> [!IMPORTANT]
+> Save a copy of both passwords somewhere off `globule`, such as Bitwarden. Without them the backups can never be decrypted.
 
 ## 5. Set up the destinations
 
-Each script uploads every archive to all of its destinations. A run counts as successful only when all of them succeed.
+Each script updates all of its destinations. A run counts as successful only when all of them succeed.
 
 ### NAS
 
@@ -136,7 +135,7 @@ mkdir -p /mnt/net/apothiki/Backups/gmail /mnt/net/apothiki/Backups/gcal
 
 ### Set up rclone
 
-[rclone](https://rclone.org/) uploads the archives to Google Drive and Dropbox. Each connection is a **remote**, stored with its sign-in token in `~/.config/rclone/rclone.conf`. Encrypt that file, because the tokens give access to your cloud storage.
+[rclone](https://rclone.org/) uploads the backups to Google Drive and Dropbox. Each connection is a **remote**, stored with its sign-in token in `~/.config/rclone/rclone.conf`. Encrypt that file, because the tokens give access to your cloud storage.
 
 If `rclone listremotes` already shows the remotes you want, skip to [Check the remotes](#check-the-remotes).
 
@@ -193,7 +192,7 @@ rclone needs your own OAuth client: its shared one is being retired during 2026.
 
 3. When asked about using a web browser, answer yes, and sign in with the account that created the project.
 
-With `drive.file`, rclone sees only what this client created. Let it create the `Backups` folder itself, or you get a second folder with the same name. If you later change the client, rclone no longer sees the old archives and can't prune them.
+With `drive.file`, rclone sees only what this client created. Let it create the `Backups` folder itself, or you get a second folder with the same name. If you later change the client, rclone no longer sees the old backups.
 
 ### Dropbox
 
@@ -249,7 +248,7 @@ rclone about gdrive:                # free space
 rclone about dropbox:
 ```
 
-Make sure each has room for `keep_last` archives from both scripts ([step 9](#9-check-on-them-and-restore)).
+Make sure each has room for one copy of your mail. The calendars take little beside it.
 
 If a sign-in stops working, renew it with `rclone config reconnect gdrive:` (or `dropbox:`).
 
@@ -269,8 +268,6 @@ If a sign-in stops working, renew it with `rclone config reconnect gdrive:` (or 
 
    | Setting | Value |
    |---|---|
-   | `[encryption] method` | `gpg` |
-   | `[encryption] recipients` | `["<key fingerprint>"]` from [step 4](#4-choose-the-encryption-key) |
    | `path` of the `nas` destination | `/mnt/net/apothiki/Backups/gmail` or `.../gcal` |
    | The `gdrive` destination | Keep it |
    | A `dropbox` destination | Add the block below |
@@ -287,6 +284,35 @@ remote = "dropbox:Backups/gmail"
 Delete the block of any destination you don't set up: a missing one fails the run.
 
 A Gmail config with `user`, `password` and `host` is from the older app password version, and fails with `missing required key`. Follow **Moving from an app password** in the [`backup_gmail.py`](../scripts/backup_gmail.py) docstring. Your downloaded mail carries over.
+
+### Move from dated archives
+
+A config with `[encryption]` and `[archive]` sections is from the version that uploaded a whole `.tar.gz` archive each time, and fails with `missing required key 'restic'`. Downloaded mail carries over.
+
+1. Install restic and create the passwords ([step 4](#4-create-the-encryption-passwords)).
+2. In each config, replace the `[encryption]` and `[archive]` sections with this. For Calendar, use `backup-gcal` and `keep_last = 30`:
+
+   ```toml
+   [restic]
+   password = "pass:backup-gmail/restic-password"
+   keep_last = 1
+   ```
+
+   Delete any `rclone_args` lines. A destination with `type = "rsync"` becomes `type = "sftp"`, with a `target` such as `user@host:/backups/gmail`.
+3. Make sure each destination has room for the new repository beside the old archives (`rclone about gdrive:`).
+4. Run `backup_gmail.py run` and `backup_gcal.py run`. They create the repositories in the same folders as before; the first Gmail run uploads the whole mailbox to each.
+5. [Restore](#restore) from each destination to check it.
+6. Delete the old archives, which the scripts no longer touch. The old Calendar archives are your only history from before the move, so keep them as long as you might need it.
+
+   ```sh
+   rm /mnt/net/apothiki/Backups/gmail/gmail-*.tar.gz.gpg
+   rclone delete gdrive:Backups/gmail --include "/gmail-*.tar.gz.gpg" --drive-use-trash=false
+   rclone delete dropbox:Backups/gmail --include "/gmail-*.tar.gz.gpg"
+   ```
+
+   For Calendar, replace `gmail` with `gcal`. With age, the names end in `.age`. Dropbox keeps deleted files recoverable for a while.
+
+   To read an old archive, decrypt and unpack it: `gpg -d <archive> | tar xz`, or `age -d -i <key file> <archive> | tar xz`.
 
 ## 7. Sign in and run the first backups
 
@@ -405,23 +431,38 @@ journalctl --user -u backup-gmail.service --since -7d
 ls -l /mnt/net/apothiki/Backups/gmail /mnt/net/apothiki/Backups/gcal
 ```
 
-A quiet night makes no new archive. Gmail makes one only when there's new mail (an edited draft counts), so deleting or relabeling mail doesn't. Calendar makes one only when an event or calendar changes, not when Google rewrites a timestamp or you change how a calendar is displayed.
+Each run uploads only the data a repository doesn't already have. A run with nothing new adds no snapshot.
 
 | | Gmail | Calendar |
 |---|---|---|
-| Each archive holds | All mail downloaded so far, including mail since deleted from Gmail | The calendars as they were at that moment |
-| Archives kept (`keep_last`) | 3 | 30, which is how far back you can undo a deletion |
+| A snapshot holds | All mail downloaded so far, including mail since deleted from Gmail | The calendars as they were at that moment |
+| Snapshots kept (`keep_last`) | 1 | 30, which is how far back you can undo a deletion |
+| Added when | New mail arrives (an edited draft counts) | An event or calendar changes, not when Google rewrites a timestamp or you change how a calendar is displayed |
+
+To see or verify a repository (`backup_gcal.py` takes the same commands):
+
+```sh
+backup_gmail.py restic nas snapshots
+backup_gmail.py restic nas check                      # add --read-data to verify every byte
+```
 
 ### Restore
 
-Try this once after the first backup, to prove that it works. On a machine with your GnuPG key, this repository and an archive downloaded from any destination:
+Try this once after the first backup, to prove that it works:
 
 ```sh
-backup_gmail.py restore gmail-<date>-<time>.tar.gz.gpg ./gmail
-backup_gcal.py restore gcal-<date>-<time>.tar.gz.gpg ./gcal
+backup_gmail.py restore nas ./gmail                   # or gdrive, dropbox
+backup_gcal.py restore nas ./gcal                     # add --snapshot <id> for an earlier state
 ```
 
-With age, save the private key from Bitwarden to a file, add `--identity <file>`, and delete the file afterwards. The restored files aren't encrypted.
+Both need the config and the restic password. The restored files aren't encrypted.
+
+Without the config, run restic with the password on any machine:
+
+```sh
+restic -r rclone:gdrive:Backups/gmail restore latest --target ./gmail
+restic -r rclone:gdrive:Backups/gcal dump latest gcal.tar > gcal.tar
+```
 
 ## YouTube playlists
 
@@ -532,8 +573,9 @@ journalctl --user -u backup-youtube.service -n 50
 | `Gmail API error 403` saying the API is disabled or not used in the project | Enable the API ([step 3](#3-rename-the-project-and-enable-the-apis)), wait a few minutes, and retry. |
 | `Gmail API failed <n> times` | Network trouble, a Google outage or a lasting rate limit. Run it again; progress is saved. |
 | `pass show <entry>` `timed out` or `failed` in the journal | `gpg-agent` is locked. See [step 8](#8-schedule-the-backups). |
+| `wrong password or no key found` | The `password` in the config isn't the one the repository was created with. |
 | `doesn't exist. Is the share mounted?` | Mount the NAS share, or create the destination directory. |
-| `rclone copyto` `failed` | Run `rclone lsd <remote>:` in your shell. If that fails, run `rclone config reconnect <remote>:`. If it works, the service is missing `RCLONE_PASSWORD_COMMAND`. |
+| `Couldn't open the repository`, or `restic init failed`, for an rclone remote | Run `rclone lsd <remote>:` in your shell. If that fails, run `rclone config reconnect <remote>:`. If it works, the service is missing `RCLONE_PASSWORD_COMMAND`. |
 | `isn't the JSON file of an OAuth client` | `credentials` points at something else, or the client isn't a **Desktop app** ([step 2](#2-create-the-project-and-oauth-client)). |
 | `Another backup_gmail.py run is in progress` | Wait for it, for example the first run started by hand. |
 | `pass show backup-youtube/refresh-token` `failed` | Run `backup_youtube.py --auth`. |
@@ -542,7 +584,7 @@ journalctl --user -u backup-youtube.service -n 50
 | `Not public, skipped` | The video is private or deleted. The script never downloads these. |
 | YouTube downloads start failing | Update yt-dlp: `uv run --upgrade --script scripts/backup_youtube.py --list`, from the repository root. |
 
-A calendar that Google refuses to share is listed in the archive's manifest, the rest are still backed up, and the run exits 1. If it's permanent, add it to `exclude`.
+A calendar that Google refuses to share is listed in the snapshot's manifest, the rest are still backed up, and the run exits 1. If it's permanent, add it to `exclude`.
 
 ## Remove access
 
@@ -557,4 +599,4 @@ A calendar that Google refuses to share is listed in the archive's manifest, the
   gcloud projects delete "$(pass show gcp/backup-scripts.json | jq -r .installed.project_id)"
   ```
 
-  Archives already on the NAS, Google Drive and Dropbox stay where they are.
+  Backups already on the NAS, Google Drive and Dropbox stay where they are.
