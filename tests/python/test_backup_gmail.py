@@ -6,9 +6,9 @@
 """Tests for scripts/backup_gmail.py. Run from the repo root: uv run tests/python/test_backup_gmail.py
 
 Gmail is faked two ways: an in-memory object that answers the few GmailApi calls the sync
-makes, and a small HTTP server on 127.0.0.1 for the token and API endpoints. The gpg round
-trip is real (symmetric, so it needs no keyring) and is skipped when gpg isn't installed.
-Nothing here touches the network.
+makes, and a small HTTP server on 127.0.0.1 for the token and API endpoints. The restic round
+trips are real, against repositories in temporary folders, and are skipped when restic isn't
+installed. Nothing here touches the network.
 """
 
 import base64
@@ -23,7 +23,6 @@ import os
 import shutil
 import subprocess
 import sys
-import tarfile
 import tempfile
 import threading
 import time
@@ -176,7 +175,6 @@ class TestSync(unittest.TestCase):
         self.assertEqual(self.count("Work.mbox"), 1)  # 64 was already in INBOX
         self.assertEqual(self.count("All Mail.mbox"), 1)  # only the unlabeled one
         self.assertIn(b"archived, no label", (self.mail / "All Mail.mbox").read_bytes())
-        self.assertTrue(self.state.data["dirty"])
 
     def test_second_run_downloads_only_new_mail(self):
         account = make_account()
@@ -207,7 +205,6 @@ class TestSync(unittest.TestCase):
         self.assertEqual(stats.new, 5)
         self.assertFalse(self.mail.exists())
         self.assertFalse((self.tmp / "state.json").exists())
-        self.assertFalse(self.state.data["dirty"])
 
     def test_deleted_between_list_and_fetch_is_skipped(self):
         api = FakeGmail({"INBOX": {"1": msg("a"), "2": msg("b")}})
@@ -245,48 +242,88 @@ class TestSync(unittest.TestCase):
         self.assertEqual(reloaded.seen, {"64", "65"})
 
 
-@unittest.skipUnless(shutil.which("gpg"), "gpg not installed")
-class TestRunTwice(unittest.TestCase):
-    def test_no_new_mail_makes_no_archive(self):
-        tmp = Path(tempfile.mkdtemp())  # short path: gpg-agent's socket name has a length limit
-        self.addCleanup(shutil.rmtree, tmp, True)
-        share = tmp / "share"
-        share.mkdir()
-        (tmp / "gnupg").mkdir(mode=0o700)
-        config = tmp / "config.toml"
-        config.write_text(f"""
+@unittest.skipUnless(shutil.which("restic"), "restic not installed")
+class TestRunWithRestic(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.share = self.tmp / "share"
+        self.share.mkdir()
+        self.config = self.tmp / "config.toml"
+        self.config.write_text(f"""
 [gmail]
 credentials = "client.json"
 refresh_token = "refresh"
-[encryption]
-method = "gpg"
-passphrase = "correct horse"
+[restic]
+password = "correct horse"
 [[destinations]]
 name = "share"
 type = "local"
-path = "{share}"
+path = "{self.share}"
 """)
-        account = make_account()
-
-        def run():
-            argv = ["-c", str(config), "--state-dir", str(tmp / "state"), "run"]
-            self.assertEqual(bg.main(argv), 0)
-            return sorted(p.name for p in share.iterdir())
-
+        self.account = make_account()
         logging.disable(logging.CRITICAL)
         self.addCleanup(logging.disable, logging.NOTSET)
         self.addCleanup(os.umask, os.umask(0o022))
-        with (
-            mock.patch.dict(os.environ, {"GNUPGHOME": str(tmp / "gnupg")}),
-            mock.patch.object(bg, "connect", lambda *a: FakeGmail(account)),
-        ):
-            (first,) = run()
-            (share / first).rename(share / "gmail-20200101-000000.tar.gz.gpg")
-            self.assertEqual(run(), ["gmail-20200101-000000.tar.gz.gpg"])
-            del account["INBOX"]["65"], account[None]["65"]  # deleting mail isn't new mail
-            self.assertEqual(run(), ["gmail-20200101-000000.tar.gz.gpg"])
-            account[None]["1f4"] = msg("brand new")
-            self.assertEqual(len(run()), 2)
+        env = mock.patch.dict(os.environ, {"RESTIC_CACHE_DIR": str(self.tmp / "cache")})
+        env.start()
+        self.addCleanup(env.stop)
+        gmail = mock.patch.object(bg, "connect", lambda *a: FakeGmail(self.account))
+        gmail.start()
+        self.addCleanup(gmail.stop)
+
+    def main(self, *command):
+        return bg.main(["-c", str(self.config), "--state-dir", str(self.tmp / "state"), *command])
+
+    def snapshots(self):
+        config = bg.load_config(self.config)
+        restic = bg.Restic(config.destinations[0], config.password)
+        return [s["short_id"] for s in json.loads(restic.run("snapshots", "--json").stdout)]
+
+    def stored_bytes(self):
+        return sum(p.stat().st_size for p in (self.share / "data").rglob("*") if p.is_file())
+
+    def test_run_keeps_one_snapshot_and_changes_it_only_for_new_mail(self):
+        self.assertEqual(self.main("run"), 0)
+        first = self.snapshots()
+        self.assertEqual(self.main("run"), 0)
+        self.assertEqual(self.snapshots(), first)
+
+        self.account[None]["1f4"] = msg("brand new")
+        self.assertEqual(self.main("run"), 0)
+
+        self.assertEqual(len(self.snapshots()), 1)
+        self.assertNotEqual(self.snapshots(), first)
+
+    def test_run_uploads_only_changed_chunks(self):
+        big = os.urandom(20_000_000)  # incompressible, so sizes show what was stored
+        self.account = {"INBOX": {"1": big}}
+        self.assertEqual(self.main("run"), 0)
+        before = self.stored_bytes()
+
+        self.account["INBOX"]["2"] = msg("small")
+        self.assertEqual(self.main("run"), 0)
+
+        # An append re-stores only the file's last chunk (at most 8 MiB).
+        self.assertLess(self.stored_bytes() - before, 9_000_000)
+
+    def test_restore_gives_back_the_mbox_files(self):
+        self.assertEqual(self.main("run"), 0)
+
+        self.assertEqual(self.main("restore", "share", str(self.tmp / "out")), 0)
+
+        mail = self.tmp / "state" / "mail"
+        self.assertEqual(
+            {p.name: p.read_bytes() for p in (self.tmp / "out").iterdir()},
+            {p.name: p.read_bytes() for p in mail.iterdir()},
+        )
+
+    def test_missing_folder_fails_without_creating_it(self):
+        self.share.rmdir()
+
+        self.assertEqual(self.main("run"), 1)
+
+        self.assertFalse(self.share.exists())
 
 
 class TestStateUpgrade(unittest.TestCase):
@@ -297,7 +334,7 @@ class TestStateUpgrade(unittest.TestCase):
             "folders": {"INBOX": {"uidvalidity": 1, "last_uid": 9, "count": 3},
                         "[Gmail]/Sent Mail": {"uidvalidity": 1, "last_uid": 4, "count": 1}},
             "seen": ["100", "200"],
-            "dirty": True,
+            "dirty": True,  # written by older versions; ignored
         }  # fmt: skip
         (tmp / "state.json").write_text(json.dumps(old))
 
@@ -306,7 +343,6 @@ class TestStateUpgrade(unittest.TestCase):
         self.assertEqual(state.seen, {"64", "c8"})  # 100 and 200 in hex
         self.assertEqual(state.folder("Sent Mail"), {"count": 1})
         self.assertEqual(state.folder("INBOX"), {"count": 3})
-        self.assertTrue(state.data["dirty"])
 
     def test_upgraded_state_is_not_converted_twice(self):
         tmp = Path(tempfile.mkdtemp())
@@ -507,7 +543,7 @@ class TestAuth(GoogleTestCase):
         config = self.tmp / "config.toml"
         config.write_text(
             f'[gmail]\ncredentials = "{client_file(self)}"\nrefresh_token = "{refresh_token}"\n'
-            + '[encryption]\nmethod = "age"\nrecipients = ["age1x"]\n'
+            + '[restic]\npassword = "x"\n'
             + '[[destinations]]\nname = "d"\ntype = "local"\npath = "/x"\n'
         )  # fmt: skip
         seen = {}
@@ -580,180 +616,18 @@ class TestAuth(GoogleTestCase):
             bg.post_token({})
 
 
-def config_for(**over):
-    raw = dict(
-        credentials="client.json", refresh_token="rt", include_spam_trash=False,
-        exclude=set(),
-        pass_timeout=1, method="age", recipients=["age1abc", "age1def"], recipients_file=None,
-        passphrase=None, prefix="gmail", compress_level=1, keep_last=2, keep_local=False,
-        skip_if_unchanged=True, destinations=[],
-    )  # fmt: skip
-    raw.update(over)
-    return bg.Config(**raw)
+class TestRestic(unittest.TestCase):
+    def test_repository_strings(self):
+        self.assertEqual(bg.Destination("a", "local", "/b/c").repository, "/b/c")
+        self.assertEqual(bg.Destination("a", "rclone", "gd:dir").repository, "rclone:gd:dir")
+        self.assertEqual(bg.Destination("a", "sftp", "u@h:/b").repository, "sftp:u@h:/b")
 
+    def test_password_is_passed_in_the_environment_not_arguments(self):
+        restic = bg.Restic(bg.Destination("a", "sftp", "u@h:/b"), "secret")
 
-class TestEncryption(unittest.TestCase):
-    def test_age_command(self):
-        cmd = bg.encrypt_command(config_for(), None)
-        self.assertEqual(cmd, ["age", "--encrypt", "-r", "age1abc", "-r", "age1def"])
-
-    def test_age_recipients_file(self):
-        cmd = bg.encrypt_command(config_for(recipients=[], recipients_file=Path("/r.txt")), None)
-        self.assertEqual(cmd[-2:], ["-R", "/r.txt"])
-
-    def test_gpg_recipient_command(self):
-        cmd = bg.encrypt_command(config_for(method="gpg", recipients=["me@x"]), None)
-        self.assertIn("--encrypt", cmd)
-        self.assertEqual(cmd[cmd.index("--recipient") + 1], "me@x")
-
-    def test_gpg_symmetric_never_puts_passphrase_in_args(self):
-        cmd = bg.encrypt_command(config_for(method="gpg", recipients=[], passphrase="secret"), 7)
-        self.assertNotIn("secret", cmd)
-        self.assertEqual(cmd[cmd.index("--passphrase-fd") + 1], "7")
-
-    @unittest.skipUnless(shutil.which("gpg"), "gpg not installed")
-    def test_gpg_archive_round_trip(self):
-        tmp = Path(tempfile.mkdtemp())
-        self.addCleanup(shutil.rmtree, tmp, True)
-        home = tmp / "gnupg"
-        home.mkdir(mode=0o700)
-        os.environ["GNUPGHOME"] = str(home)
-        self.addCleanup(os.environ.pop, "GNUPGHOME", None)
-        mail = tmp / "mail"
-        mail.mkdir()
-        (mail / "INBOX.mbox").write_bytes(bg.mbox_entry(msg("hi"), None))
-        config = config_for(method="gpg", recipients=[], passphrase="pass:x")
-        secrets = bg.Secrets()
-        secrets._cache["x"] = "correct horse"
-        out = tmp / f"gmail-20260101-030000.{config.extension}"
-
-        bg.build_archive(config, secrets, mail, out)
-
-        self.assertFalse(out.with_name(out.name + ".part").exists())
-        self.assertNotIn(b"Subject: hi", out.read_bytes())
-        self.assertNotIn(b"ustar", out.read_bytes())
-        dec = bg.subprocess.run(
-            ["gpg", "--batch", "--quiet", "--pinentry-mode", "loopback",
-             "--passphrase", "correct horse", "--decrypt", str(out)],
-            capture_output=True,
-        )  # fmt: skip
-        self.assertEqual(dec.returncode, 0, dec.stderr)
-        with tarfile.open(fileobj=io.BytesIO(dec.stdout), mode="r:gz") as tar:
-            names = tar.getnames()
-        self.assertIn("gmail-20260101-030000/INBOX.mbox", names)
-        self.assertIn("gmail-20260101-030000/manifest.json", names)
-
-    def test_restore_unpacks_flat(self):
-        """A stub `age` that just cats the file stands in for decryption."""
-        import os
-
-        tmp = Path(tempfile.mkdtemp())
-        self.addCleanup(shutil.rmtree, tmp, True)
-        bindir = tmp / "bin"
-        bindir.mkdir()
-        stub = bindir / "age"
-        stub.write_text('#!/bin/sh\nfor last; do :; done\ncat "$last"\n')
-        stub.chmod(0o755)
-        old_path = os.environ["PATH"]
-        os.environ["PATH"] = f"{bindir}:{old_path}"
-        self.addCleanup(os.environ.__setitem__, "PATH", old_path)
-        src = tmp / "INBOX.mbox"
-        src.write_bytes(bg.mbox_entry(msg("hi"), None))
-        archive = tmp / "gmail-20260101-030000.tar.gz.age"
-        with tarfile.open(archive, "w:gz") as tar:
-            tar.add(src, arcname="gmail-20260101-030000/INBOX.mbox")
-
-        names = bg.restore_archive(archive, tmp / "out", None)
-
-        self.assertEqual(names, ["INBOX.mbox"])
-        self.assertIn(b"Subject: hi", (tmp / "out" / "INBOX.mbox").read_bytes())
-
-    def test_restore_rejects_unknown_extension(self):
-        with self.assertRaises(bg.BackupError):
-            bg.restore_archive(Path("x.tar.gz"), Path("/nonexistent"), None)
-
-
-class TestRetention(unittest.TestCase):
-    def test_keeps_newest_and_ignores_other_files(self):
-        config = config_for()
-        names = [
-            "gmail-20260101-030000.tar.gz.age",
-            "gmail-20260103-030000.tar.gz.age",
-            "gmail-20260102-030000.tar.gz.age",
-            "notes.txt",
-            "gmail-20260105-030000.tar.gz.gpg",  # other method: not ours
-            "other-20250101-000000.tar.gz.age",
-        ]
-        self.assertEqual(bg.old_archives(names, config, 2), ["gmail-20260101-030000.tar.gz.age"])
-
-    def test_zero_means_keep_all(self):
-        names = [f"gmail-2026010{i}-030000.tar.gz.age" for i in range(1, 6)]
-        self.assertEqual(bg.old_archives(names, config_for(), 0), [])
-
-    def test_rclone_join(self):
-        self.assertEqual(bg.rclone_join("gd:dir", "a"), "gd:dir/a")
-        self.assertEqual(bg.rclone_join("gd:", "a"), "gd:a")
-        self.assertEqual(bg.rclone_join("gd:dir/", "a"), "gd:dir/a")
-
-
-class TestUpload(unittest.TestCase):
-    def setUp(self):
-        self.tmp = Path(tempfile.mkdtemp())
-        self.addCleanup(shutil.rmtree, self.tmp, True)
-        self.archive = self.tmp / "gmail-20260105-030000.tar.gz.age"
-        self.archive.write_bytes(b"cipher")
-
-    def test_local_copies_and_prunes(self):
-        dest_dir = self.tmp / "share"
-        dest_dir.mkdir()
-        for day in ("01", "02", "03"):
-            (dest_dir / f"gmail-202601{day}-030000.tar.gz.age").write_bytes(b"old")
-        (dest_dir / "keep-me.txt").write_text("x")
-        dest = bg.Destination("nas", "local", str(dest_dir))
-        bg.upload(dest, self.archive, config_for(keep_last=2))
-        left = sorted(p.name for p in dest_dir.iterdir())
-        self.assertEqual(
-            left,
-            ["gmail-20260103-030000.tar.gz.age", "gmail-20260105-030000.tar.gz.age", "keep-me.txt"],
-        )
-
-    def test_local_missing_dir_is_an_error_not_created(self):
-        dest = bg.Destination("nas", "local", str(self.tmp / "unmounted"))
-        with self.assertRaises(bg.BackupError):
-            bg.upload(dest, self.archive, config_for())
-        self.assertFalse((self.tmp / "unmounted").exists())
-
-    def test_rclone_commands(self):
-        calls = []
-
-        def fake(args, timeout=None, check=False):
-            calls.append(args)
-            out = "\n".join(
-                f"gmail-202601{d}-030000.tar.gz.age" for d in ("01", "02", "05")
-            )
-            return bg.subprocess.CompletedProcess(args, 0, out if args[1] == "lsf" else "", "")
-
-        orig, bg.run_cmd = bg.run_cmd, fake
-        self.addCleanup(setattr, bg, "run_cmd", orig)
-        dest = bg.Destination("gd", "rclone", "gd:Backups", ["--fast-list"])
-        bg.upload(dest, self.archive, config_for(keep_last=2))
-        self.assertEqual(calls[0][:2], ["rclone", "copyto"])
-        self.assertEqual(calls[0][3], "gd:Backups/gmail-20260105-030000.tar.gz.age")
-        self.assertEqual(calls[-1], ["rclone", "deletefile", "gd:Backups/gmail-20260101-030000.tar.gz.age"])
-
-    def test_rsync_command(self):
-        calls = []
-
-        def fake(args, timeout=None, check=False):
-            calls.append(args)
-            return bg.subprocess.CompletedProcess(args, 0, "", "")
-
-        orig, bg.run_cmd = bg.run_cmd, fake
-        self.addCleanup(setattr, bg, "run_cmd", orig)
-        bg.upload(bg.Destination("box", "rsync", "u@h:/b", ["-e", "ssh -p 2"]), self.archive, config_for())
-        self.assertEqual(calls[0][0], "rsync")
-        self.assertEqual(calls[0][-1], "u@h:/b/")
-        self.assertIn("-e", calls[0])
+        self.assertNotIn("secret", " ".join(restic.args("snapshots")))
+        self.assertEqual(restic.env["RESTIC_PASSWORD"], "secret")
+        self.assertIn("sftp.args=-oBatchMode=yes", restic.args("snapshots"))
 
 
 class TestConfig(unittest.TestCase):
@@ -767,13 +641,13 @@ class TestConfig(unittest.TestCase):
     def test_example_config_loads(self):
         config = bg.load_config(self.write(bg.EXAMPLE_CONFIG))
         self.assertEqual([d.type for d in config.destinations], ["local", "rclone"])
-        self.assertEqual(config.extension, "tar.gz.age")
+        self.assertEqual(config.keep_last, 1)
         self.assertEqual(config.destinations[1].location, "gdrive:Backups/gmail")
 
     def test_example_config_has_no_password(self):
         config = bg.load_config(self.write(bg.EXAMPLE_CONFIG))
         self.assertEqual(config.refresh_token, "pass:backup-gmail/refresh-token")
-        self.assertNotIn("password", bg.EXAMPLE_CONFIG.replace("passphrase", ""))
+        self.assertEqual(config.password, "pass:backup-gmail/restic-password")
 
     def test_old_app_password_config_is_rejected_with_missing_key(self):
         text = bg.EXAMPLE_CONFIG.replace('credentials = "pass:gcp/backup-scripts.json"', 'user = "a@b.c"')
@@ -784,9 +658,9 @@ class TestConfig(unittest.TestCase):
         with self.assertRaises(bg.BackupError):
             bg.load_config(Path("/nonexistent/config.toml"))
 
-    def test_rejects_passphrase_with_age(self):
-        text = bg.EXAMPLE_CONFIG.replace("# passphrase", "passphrase")
-        with self.assertRaisesRegex(bg.BackupError, "passphrase"):
+    def test_archive_config_is_rejected_with_missing_key(self):
+        text = bg.EXAMPLE_CONFIG.replace("[restic]", "[encryption]")
+        with self.assertRaisesRegex(bg.BackupError, "restic"):
             bg.load_config(self.write(text))
 
     def test_rejects_unknown_destination_type(self):

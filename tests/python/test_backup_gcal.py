@@ -6,8 +6,8 @@
 """Tests for scripts/backup_gcal.py. Run from the repo root: uv run tests/python/test_backup_gcal.py
 
 Google is faked with a small HTTP server on 127.0.0.1 that answers the token and calendar
-endpoints. The gpg round trip is real (symmetric, so it needs no keyring) and is skipped
-when gpg isn't installed. Nothing here touches the network.
+endpoints. The restic round trips are real, against repositories in temporary folders, and
+are skipped when restic isn't installed. Nothing here touches the network.
 """
 
 import base64
@@ -321,7 +321,7 @@ class TestAuth(GoogleTestCase):
         config = self.tmp / "config.toml"
         config.write_text(
             "[gcal]\n" + self.CONFIG.format(client_file(self), refresh_token)
-            + '[encryption]\nmethod = "age"\nrecipients = ["age1x"]\n'
+            + '[restic]\npassword = "x"\n'
             + '[[destinations]]\nname = "d"\ntype = "local"\npath = "/x"\n'
         )  # fmt: skip
         seen = {}
@@ -387,63 +387,46 @@ class TestAuth(GoogleTestCase):
             bg.post_token({})
 
 
-@unittest.skipUnless(shutil.which("gpg"), "gpg not installed")
+@unittest.skipUnless(shutil.which("restic"), "restic not installed")
 class TestEndToEnd(GoogleTestCase):
     def setUp(self):
         super().setUp()
-        home = Path(tempfile.mkdtemp())  # short path: gpg-agent's socket name has a length limit
-        self.addCleanup(shutil.rmtree, home, True)
-        old = os.environ.get("GNUPGHOME")
-        os.environ["GNUPGHOME"] = str(home)
-        self.addCleanup(
-            lambda: os.environ.pop("GNUPGHOME") if old is None else os.environ.update(GNUPGHOME=old)
-        )
         old_umask = os.umask(0o022)
         self.addCleanup(os.umask, old_umask)
+        env = mock.patch.dict(os.environ, {"RESTIC_CACHE_DIR": str(self.tmp / "cache")})
+        env.start()
+        self.addCleanup(env.stop)
         self.share = self.tmp / "share"
         self.share.mkdir()
         self.config = self.tmp / "config.toml"
-        self.config.write_text(f"""
-[gcal]
-credentials = "{client_file(self)}"
-refresh_token = "refresh"
-[encryption]
-method = "gpg"
-passphrase = "correct horse"
-[[destinations]]
-name = "share"
-type = "local"
-path = "{self.share}"
-""")
+        self.write_config([self.share])
+
+    def write_config(self, folders, keep_last=30):
+        destinations = "".join(
+            f'[[destinations]]\nname = "{p.name}"\ntype = "local"\npath = "{p}"\n' for p in folders
+        )
+        self.config.write_text(
+            f'[gcal]\ncredentials = "{client_file(self)}"\nrefresh_token = "refresh"\n'
+            f'[restic]\npassword = "correct horse"\nkeep_last = {keep_last}\n' + destinations
+        )
 
     def run_script(self, *args):
         return bg.main(["-c", str(self.config), "--state-dir", str(self.tmp / "state"), *args])
 
-    def archives(self):
-        return sorted(self.share.iterdir())
+    def snapshots(self, folder=None):
+        dest = bg.Destination("d", "local", str(folder or self.share))
+        out = bg.Restic(dest, "correct horse").run("snapshots", "--json").stdout
+        return [s["short_id"] for s in json.loads(out)]
+
+    def restore(self, *args):
+        out = Path(tempfile.mkdtemp(dir=self.tmp))
+        self.assertEqual(self.run_script("restore", "share", str(out), *args), 0)
+        return out
 
     def test_run_then_restore(self):
         self.assertEqual(self.run_script("run"), 0)
-        (archive,) = self.archives()
-        self.assertNotIn(b"VCALENDAR", archive.read_bytes())
-        self.assertEqual(sorted(p.name for p in (self.tmp / "state").rglob("*") if p.is_file()),
-                         ["lock", "state.json"])  # fmt: skip
-        dec = bg.subprocess.run(
-            ["gpg", "--batch", "--quiet", "--pinentry-mode", "loopback",
-             "--passphrase", "correct horse", "--decrypt", str(archive)],
-            capture_output=True,
-        )  # fmt: skip
-        self.assertEqual(dec.returncode, 0, dec.stderr)
-        # A stub `age` that just cats the file stands in for the interactive passphrase.
-        bindir = self.tmp / "bin"
-        bindir.mkdir()
-        (bindir / "age").write_text('#!/bin/sh\nfor last; do :; done\ncat "$last"\n')
-        (bindir / "age").chmod(0o755)
-        self.patch(os, "environ", {**os.environ, "PATH": f"{bindir}:{os.environ['PATH']}"})
-        plain = self.tmp / "gcal.tar.gz.age"
-        plain.write_bytes(dec.stdout)
-        out = self.tmp / "out"
-        self.assertEqual(self.run_script("restore", str(plain), str(out)), 0)
+
+        out = self.restore()
 
         self.assertEqual(
             sorted(p.name for p in out.iterdir()),
@@ -452,86 +435,65 @@ path = "{self.share}"
         )  # fmt: skip
         saved = json.loads((out / "me@x.com.json").read_text())
         self.assertEqual(saved["events"], sorted(make_account()["me@x.com"][1], key=lambda e: e["id"]))
+        self.assertEqual([p.name for p in (self.tmp / "state").iterdir()], ["lock"])
 
-    def test_second_run_archives_only_changes(self):
+    def test_second_run_adds_a_snapshot_only_for_changes(self):
         self.run_script("run")
-        self.assertEqual(self.run_script("run"), 0)
-        self.assertEqual(len(self.archives()), 1)
+        (first,) = self.snapshots()
         for event in self.google.account["hol@group"][1]:
             event["updated"] = "2026-01-01T00:00:00.000Z"
         self.assertEqual(self.run_script("run"), 0)
-        self.assertEqual(len(self.archives()), 1)
-        first = self.archives()[0]
-        first.rename(first.with_name("gcal-20200101-000000.tar.gz.gpg"))  # same-second names clash
+        self.assertEqual(self.snapshots(), [first])
+
         self.google.account["hol@group"][1].clear()
         self.assertEqual(self.run_script("run"), 0)
-        self.assertEqual(len(self.archives()), 2)
+
+        self.assertEqual(len(self.snapshots()), 2)
+        self.assertIn("New Year", (self.restore("--snapshot", first) / "Days off.ics").read_text())
+        self.assertNotIn("New Year", (self.restore() / "Days off.ics").read_text())
+
+    def test_keep_last_removes_older_snapshots(self):
+        self.write_config([self.share], keep_last=1)
+        self.run_script("run")
+        (first,) = self.snapshots()
+        self.google.account["hol@group"][1].clear()
+
+        self.run_script("run")
+
+        self.assertEqual(len(self.snapshots()), 1)
+        self.assertNotEqual(self.snapshots(), [first])
 
     def test_dry_run_writes_nothing(self):
         self.assertEqual(self.run_script("run", "--dry-run"), 0)
-        self.assertEqual(self.archives(), [])
+
+        self.assertEqual(list(self.share.iterdir()), [])
         self.assertFalse((self.tmp / "state").exists())
 
-    def test_failed_upload_is_retried_next_run(self):
-        self.share.rmdir()
+    def test_failed_destination_catches_up_next_run(self):
+        other = self.tmp / "other"
+        self.write_config([self.share, other])
         self.assertEqual(self.run_script("run"), 1)
-        self.share.mkdir()
+        other.mkdir()
+
         self.assertEqual(self.run_script("run"), 0)
-        self.assertEqual(len(self.archives()), 1)
 
-    def test_partial_backup_is_uploaded_but_exits_1(self):
+        self.assertEqual(len(self.snapshots()), 1)
+        self.assertEqual(len(self.snapshots(other)), 1)
+
+    def test_old_archives_in_the_folder_are_left_alone(self):
+        old = self.share / "gcal-20260101-030000.tar.gz.gpg"
+        old.write_bytes(b"old")
+
+        self.assertEqual(self.run_script("run"), 0)
+
+        self.assertEqual(old.read_bytes(), b"old")
+
+    def test_partial_backup_is_saved_but_exits_1(self):
         self.google.errors["hol%40group/events"] = [(404, {})]
+
         self.assertEqual(self.run_script("run"), 1)
-        self.assertEqual(len(self.archives()), 1)
 
-
-def config_for(**over):
-    raw = dict(
-        credentials="client.json", refresh_token="r", exclude=set(), pass_timeout=1,
-        method="age", recipients=["age1abc"], recipients_file=None, passphrase=None, prefix="gcal",
-        compress_level=1, keep_last=2, keep_local=False, skip_if_unchanged=True, destinations=[],
-    )  # fmt: skip
-    raw.update(over)
-    return bg.Config(**raw)
-
-
-class TestUpload(unittest.TestCase):
-    def setUp(self):
-        self.tmp = Path(tempfile.mkdtemp())
-        self.addCleanup(shutil.rmtree, self.tmp, True)
-        self.archive = self.tmp / "gcal-20260105-030000.tar.gz.age"
-        self.archive.write_bytes(b"cipher")
-        self.calls = []
-        self.addCleanup(setattr, bg, "run_cmd", bg.run_cmd)
-
-        def fake(args, timeout=None, check=False, stdin=None):
-            self.calls.append(args)
-            listing = "\n".join(f"gcal-202601{d}-030000.tar.gz.age" for d in ("01", "02", "05"))
-            return bg.subprocess.CompletedProcess(args, 0, listing if args[1] == "lsf" else "", "")
-
-        bg.run_cmd = fake
-
-    def test_local_prunes_only_our_archives(self):
-        share = self.tmp / "share"
-        share.mkdir()
-        for name in ("gcal-20260101-030000.tar.gz.age", "gcal-20260103-030000.tar.gz.age",
-                     "gmail-20260101-030000.tar.gz.age"):  # fmt: skip
-            (share / name).write_bytes(b"old")
-        bg.upload(bg.Destination("nas", "local", str(share)), self.archive, config_for())
-        self.assertEqual(
-            sorted(p.name for p in share.iterdir()),
-            ["gcal-20260103-030000.tar.gz.age", "gcal-20260105-030000.tar.gz.age",
-             "gmail-20260101-030000.tar.gz.age"],
-        )  # fmt: skip
-
-    def test_rclone(self):
-        bg.upload(bg.Destination("gd", "rclone", "gd:B"), self.archive, config_for())
-        self.assertEqual(self.calls[0][3], "gd:B/gcal-20260105-030000.tar.gz.age")
-        self.assertEqual(self.calls[-1], ["rclone", "deletefile", "gd:B/gcal-20260101-030000.tar.gz.age"])
-
-    def test_rsync(self):
-        bg.upload(bg.Destination("box", "rsync", "u@h:/b"), self.archive, config_for())
-        self.assertEqual((self.calls[0][0], self.calls[0][-1]), ("rsync", "u@h:/b/"))
+        self.assertEqual(len(self.snapshots()), 1)
 
 
 class TestConfig(unittest.TestCase):
@@ -544,7 +506,7 @@ class TestConfig(unittest.TestCase):
     def test_example_config_loads(self):
         config = self.load(bg.EXAMPLE_CONFIG)
         self.assertEqual([d.type for d in config.destinations], ["local", "rclone"])
-        self.assertEqual((config.prefix, config.keep_last), ("gcal", 30))
+        self.assertEqual((config.password, config.keep_last), ("pass:backup-gcal/restic-password", 30))
 
     def test_missing_key(self):
         with self.assertRaisesRegex(bg.BackupError, "credentials"):
