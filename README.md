@@ -12,6 +12,7 @@ A collection of various useful scripts
 | [`backup_pass.py`](scripts/backup_pass.py) | Backs up each machine's [pass](https://www.passwordstore.org) store, decrypted, to your Bitwarden vault, and restores it (needs Bitwarden Premium). |
 | [`backup_youtube.py`](scripts/backup_youtube.py) | Downloads the public videos in your YouTube playlists, one folder per playlist. |
 | [`ovpn.py`](scripts/ovpn.py) | Connects to NordVPN with OpenVPN, using NordVPN's recommended US server by default. |
+| [`sonarqube.sh`](scripts/sonarqube.sh) | Sets up and starts a self-hosted [SonarQube](https://docs.sonarsource.com/sonarqube-community-build) Community Build server with Rust analysis on Debian, in Docker. |
 
 ## Usage
 
@@ -24,9 +25,10 @@ scripts/backup_nas.py status               # latest snapshot, size and disk usag
 scripts/backup_pass.py list                # list the pass backups in your Bitwarden vault
 scripts/backup_youtube.py --list           # list your playlists
 scripts/ovpn.py --tcp                      # connect over TCP instead of UDP
+scripts/sonarqube.sh                       # set up if needed, then start SonarQube on port 9000
 ```
 
-Apart from `example-config`, these need setup first: a config file and credentials for the backup scripts, a Google sign-in for `backup_youtube.py`, `bw login` for `backup_pass.py`, and the `NORD_USER` and `NORD_PASS` environment variables for `ovpn.py`. The docstring at the top of each script describes what it needs. For full setup guides, see [Google backups](docs/google-backups.md) (Gmail, Calendar and YouTube) and, for the NAS backup destination, [Hetzner Storage Box for restic backups](docs/hetzner-storage-box.md).
+Apart from `example-config`, these need setup first: a config file and credentials for the backup scripts, a Google sign-in for `backup_youtube.py`, `bw login` for `backup_pass.py`, and the `NORD_USER` and `NORD_PASS` environment variables for `ovpn.py`. `sonarqube.sh` needs only `sudo`; it listens on every interface over plain HTTP, so on a new server change the `admin`/`admin` password right away. The docstring at the top of each script describes what it needs. For full setup guides, see [Google backups](docs/google-backups.md) (Gmail, Calendar and YouTube) and, for the NAS backup destination, [Hetzner Storage Box for restic backups](docs/hetzner-storage-box.md).
 
 ## Install
 
